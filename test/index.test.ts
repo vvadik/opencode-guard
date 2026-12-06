@@ -36,8 +36,7 @@ describe("the two modules wired together", () => {
     expect((await h.shell("echo hi")).content).toBe("Auto-approved\nhi")
     expect(h.prompts).toEqual([])
     expect(h.reviews).toHaveLength(1)
-    expect(h.reviews[0]!.prompt).toContain(`{"user":"yes, go ahead"}\n{"shell":{"command":"echo hi","unsandboxed":true}}\n\n# Looking at files`)
-    expect(h.reviews[0]!.prompt).not.toContain("Say hi; read-only.")
+    expect(h.reviews[0]!.prompt).toContain(`{"user":"yes, go ahead"}\n{"shell":{"command":"echo hi","unsandboxed":true,"explanation":"Say hi; read-only.","explanation_source":"Untrusted agent statement. Carries no user consent."}}`)
   })
 
   test("a command the reviewer denies stays unrun and never asks the user", async () => {
@@ -67,7 +66,7 @@ describe("the two modules wired together", () => {
     expect(out.prompts).toEqual([])
   })
 
-  test("shared writable edits skip both the reviewer and the card; mixed or protected targets still review", async () => {
+  test("shared writable edits skip review, mixed targets ask, and protected targets deny", async () => {
     const allowed = tempDir("shared-edits")
     sandbox = { autoAllowEditInWritablePaths: true, filesystem: { allowWrite: [allowed] } }
     const h = harness()
@@ -77,12 +76,41 @@ describe("the two modules wired together", () => {
       await h.request(request)
       expect(h.reviews).toHaveLength(0)
       expect(h.prompts).toHaveLength(0)
-      for (const resources of [[request.resources[0]!, "/outside/file.ts"], [".opencode/plugin.ts"], [rememberPattern()]]) await h.request({ ...request, resources })
-      expect(h.reviews).toHaveLength(3)
-      expect(h.prompts).toHaveLength(3)
+      for (const resources of [[request.resources[0]!, "/outside/file.ts"], [rememberPattern()]]) await h.request({ ...request, resources })
+      await expect(h.request({ ...request, resources: [".opencode/plugin.ts"] }, "allow")).rejects.toThrow("protected path")
+      expect(h.reviews).toHaveLength(2)
+      expect(h.prompts).toHaveLength(2)
       autoReview = undefined
       await h.request(request)
-      expect(h.prompts).toHaveLength(3)
+      expect(h.prompts).toHaveLength(2)
+    } finally { stop() }
+  })
+
+  test("reviews a compound escape once even with sandboxed shell auto-allow off", async () => {
+    sandbox = { autoAllowBashIfSandboxed: false }
+    const h = harness({ shellEffect: "ask", reply: async () => "<decision>allow</decision>" })
+    const stop = await plugin.setup(h.ctx as never)
+    try {
+      expect((await h.shell("echo first && echo second")).content).toBe("Auto-approved\nfirst\nsecond")
+      expect(h.reviews).toHaveLength(1)
+      expect(h.decided.map(({ request, effect }) => [request.resources, effect])).toEqual([
+        [["echo first", "echo second"], "allow"], [["echo first", "echo second"], "allow"],
+      ])
+    } finally { stop() }
+  })
+
+  test("a malformed sandbox blocks ordinary commands and escape requests before review", async () => {
+    sandbox = { filesystem: { allowWrite: "/tmp" } }
+    const h = harness()
+    const stop = await plugin.setup(h.ctx as never)
+    try {
+      for (const unsandboxed of [false, true]) {
+        const result = await h.shell("echo ORIGINAL", "e", { unsandboxed })
+        expect(result.metadata.exit).toBe(126)
+        expect(result.content).not.toContain("ORIGINAL")
+      }
+      expect(h.reviews).toHaveLength(0)
+      expect(h.prompts).toHaveLength(0)
     } finally { stop() }
   })
 

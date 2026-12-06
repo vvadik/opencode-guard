@@ -1,5 +1,7 @@
 import { resolve } from "node:path"
 import { Schema } from "effect"
+import { ShellParse } from "@opencode/core/shell/parse"
+import { Effect } from "effect"
 import { tempDir } from "./tmp.ts"
 
 /**
@@ -87,7 +89,7 @@ export function harness(options: { reply?: () => Promise<string>; answer?: Answe
   }
   const ctx = {
     location: { directory: workspace, project: { directory: workspace } },
-    app: { name: "opencode", version: "2.1.2", channel: "latest" },
+    app: { name: "opencode", version: "2.3.2", channel: "latest" },
     event: { subscribe: async function* ({ signal }: { signal: AbortSignal }) {
       const queue: Event[] = []
       let wake: (() => void) | undefined
@@ -143,20 +145,25 @@ export function harness(options: { reply?: () => Promise<string>; answer?: Answe
   async function shellTool(input: { command: string; workdir?: string }, id: string) {
     const event = { command: input.command, cwd: input.workdir, shell: "/bin/sh", env: {} as Record<string, string> }
     await run("shell.create.before", event)
-    // OpenCode's own check for the same call, which the user's rules allow unless `shellEffect` says otherwise.
-    await request({ sessionID: "s", agent: "build", action: "shell", resources: [event.command], save: ["*"], source: { type: "tool", messageID: "m", id } }, options.shellEffect ?? "allow")
-    if (event.shell !== "/bin/sh") return { content: "(sandboxed)" }
+    const cwd = resolve(workspace, event.cwd ?? ".")
+    const parsed = await Effect.runPromise(ShellParse.scan(event.command, "/bin/sh", cwd)).catch(() => undefined)
+    if (parsed?.commands.length) await request({
+      sessionID: "s", agent: "build", action: "shell", resources: parsed.commands.map(({ resource }) => resource),
+      save: parsed.commands.map(({ save }) => save), source: { type: "tool", messageID: "m", id },
+    }, options.shellEffect ?? "allow")
+    if (event.shell !== "/bin/sh") return { content: "(sandboxed)", metadata: { status: "completed", exit: 0 } }
     ran.push(event.command)
-    const out = Bun.spawnSync(["/bin/sh", "-c", event.command], { cwd: resolve(workspace, event.cwd ?? ".") })
-    return { content: out.stdout.toString().trim(), metadata: { status: "completed" } }
+    const out = Bun.spawnSync(["/bin/sh", "-c", event.command], { cwd })
+    return { content: out.stdout.toString().trim() || out.stderr.toString().trim(), metadata: { status: "completed", exit: out.exitCode } }
   }
   /** A shell call as the agent makes it; unsandboxed unless `extra` says otherwise. */
   async function shell(command: string, explanation = "Say hi; read-only.", extra: Record<string, unknown> = {}) {
-    call = { id: `c${++calls}`, input: { command, unsandboxed: true, explanation, ...extra } }
-    const before = { tool: "shell", sessionID: "s", agent: "build", messageID: "m", id: call.id, input: { ...call.input } }
+    const current = { id: `c${++calls}`, input: { command, unsandboxed: true, explanation, ...extra } }
+    call = current
+    const before = { tool: "shell", sessionID: "s", agent: "build", messageID: "m", id: current.id, input: { ...current.input } }
     await run("tool.execute.before", before)
     received.push(before.input)
-    const after = { tool: "shell", id: call.id, input: before.input, status: "completed", result: await shellTool(before.input as { command: string }, call.id) }
+    const after = { ...before, status: "completed", result: await shellTool(before.input as { command: string }, current.id) }
     await run("tool.execute.after", after)
     return after.result
   }

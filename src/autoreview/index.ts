@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import type { Plugin } from "@opencode/plugin"
-import { type AutoReviewConfig, type ModelRef, loadAutoReview } from "./config.ts"
+import { atPath, type AutoReviewConfig, type ModelRef, loadAutoReview, readEscalationMode } from "./config.ts"
 import { words } from "./i18n.ts"
 import { fingerprint, logReview, reviewRevision } from "./log.ts"
 import { look } from "./look.ts"
@@ -126,11 +126,13 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
   })
 
   /** The `autoReview` section, or why it cannot be used; undefined when off. */
-  function autoReview(): AutoReviewConfig | Error | undefined {
+  function autoReview() {
+    let raw: unknown
     try {
-      return loadAutoReview(options.section())
+      raw = options.section()
+      return { config: loadAutoReview(raw), escalationMode: readEscalationMode(raw) }
     } catch (error) {
-      return error instanceof Error ? error : new Error(String(error))
+      return { config: error instanceof Error ? error : new Error(String(error)), escalationMode: readEscalationMode(raw) }
     }
   }
 
@@ -187,6 +189,7 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
   ) {
     const progress = reviewProgress()
     const stats = { phase: "context", contextMs: 0, prepareMs: 0, promptTokens: 0, omitted: 0, truncated: 0, instructionsHash: "", scopeHash: "" }
+    let sandboxViolationsCount = 0
     let phaseStarted = Date.now()
     let result: Review
     try {
@@ -205,11 +208,13 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
       const given = instructions(workspace)
       stats.instructionsHash = fingerprint(given.join("\n"))
       stats.scopeHash = fingerprint(JSON.stringify(writeScope ?? null))
+      const entries = transcriptEntries(messages, event.source?.id, config.answerSource, config.toolAnswers, config.messageAnswers)
+      sandboxViolationsCount = entries.reduce((count, entry) => count + (entry.sandboxViolationsCount ?? 0), 0)
       const prompt = reviewPrompt({
         policy: config.policy,
         cwd: workspace,
         instructions: given,
-        transcript: renderTranscript(transcriptEntries(messages, event.source?.id, config.answerSource, config.toolAnswers, config.messageAnswers), stats),
+        transcript: renderTranscript(entries, stats),
         action: actionLine({ action: event.action, resources: event.resources, ...(event.metadata && { metadata: event.metadata }) }),
         ...(writeScope && { writeScope }),
         processes: processes.forSession(event.sessionID),
@@ -229,17 +234,17 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
       }
       const ask = async (text: string, signal: AbortSignal) => (await (options.generate ? options.generate({ prompt: text, model: config.model }, signal) : ctx.generate.text({ prompt: text, model: config.model }, { signal }))).text
       return runReview(prompt, ask, lookAt, { signal, progress })
-      }, REVIEW_TIMEOUT_MS)) ?? { outcome: { kind: "timeout" }, rounds: progress.rounds, ...(progress.answer !== undefined && { answer: progress.answer }) }
+      }, config.timeoutMs)) ?? { outcome: { kind: "timeout" }, rounds: progress.rounds, ...(progress.answer !== undefined && { answer: progress.answer }) }
     } catch (error) {
       result = { outcome: { kind: "error", error: truncate(error instanceof Error ? error.message : String(error), 50) }, rounds: progress.rounds, ...(progress.answer !== undefined && { answer: progress.answer }) }
     }
     if (stats.phase === "context") stats.contextMs = Date.now() - phaseStarted
     if (stats.phase === "prepare") stats.prepareMs = Date.now() - phaseStarted
-    return { ...result, stats, calls: progress.calls.map(({ started, ...call }, index) => ({ ...call, ...(result.outcome.kind === "timeout" && index === progress.calls.length - 1 && call.status !== "completed" ? { ms: Date.now() - started, status: "timeout" } : call.status === "running" ? { ms: Date.now() - started, status: "interrupted" } : {}) })), lookups: progress.lookups, repairs: progress.repairs }
+    return { ...result, stats, sandboxViolationsCount, calls: progress.calls.map(({ started, ...call }, index) => ({ ...call, ...(result.outcome.kind === "timeout" && index === progress.calls.length - 1 && call.status !== "completed" ? { ms: Date.now() - started, status: "timeout" } : call.status === "running" ? { ms: Date.now() - started, status: "interrupted" } : {}) })), lookups: progress.lookups, repairs: progress.repairs }
   }
 
   /** The line on the prompt saying why the review left the request to the user. */
-  function why(outcome: Outcome): string {
+  function why(outcome: Outcome, timeoutMs: number): string {
     switch (outcome.kind) {
       case "verdict":
         return outcome.verdict.reason || say.noReason
@@ -248,13 +253,14 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
       case "kept-looking":
         return say.keptLooking(LOOK_ROUNDS)
       case "timeout":
-        return say.timeout(REVIEW_TIMEOUT_MS / 1000)
+        return say.timeout(timeoutMs / 1000)
       case "error":
         return say.failed(outcome.error)
     }
   }
 
   await ctx.permission.hook("evaluate", async (event) => {
+    if (event.effect === "deny") return
     const token = event.metadata?.[STAND_IN]
     const own = typeof token === "string" ? standIns.get(token) : undefined
     if (own && own.sessionID === event.sessionID && own.action === event.action && own.shown.length === event.resources.length && own.shown.every((resource, index) => resource === event.resources[index])) {
@@ -268,20 +274,22 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
     if (event.resources.some(isRememberPattern)) event.effect = "ask"
     if (event.effect !== "ask") return
     // Off, OpenCode asks as it would; on but unusable, the user answers on this module's prompt unreviewed.
-    const config = autoReview()
+    const { config, escalationMode } = autoReview()
     if (config === undefined) return
     // Under T3, only its Auto mode is ours to review; every other mode is T3's own question.
     if (await leavesToT3(event.sessionID)) return
-    let outcome: Outcome | undefined
+    let outcome: Outcome
     const reviewID = randomUUID()
     const started = Date.now()
     const base = { schemaVersion: 2, reviewID, time: new Date(started).toISOString(), sessionID: event.sessionID, ...(event.source && { callID: event.source.id }), cwd: workspace, action: event.action, resources: truncate(event.resources.join("\n"), 500), codeRevision: reviewRevision, opencodeVersion: ctx.app.version }
+    const unsandboxed = atPath(event.metadata, "input.unsandboxed")
+    const reviewFields = { ...base, type: "review", escalationMode, ...(typeof unsandboxed === "boolean" && { unsandboxed }) }
+    const timeoutMs = config instanceof Error ? REVIEW_TIMEOUT_MS : config.timeoutMs
     if (!(config instanceof Error)) {
       const done = await review(event, config)
       outcome = done.outcome
       logReview({
-        ...base,
-        type: "review",
+        ...reviewFields,
         policyHash: fingerprint(config.policy),
         model: `${config.model.providerID}/${config.model.id}`,
         ...(config.model.variant && { variant: config.model.variant }),
@@ -291,6 +299,8 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
         calls: done.calls,
         lookups: done.lookups,
         repairs: done.repairs,
+        sandboxViolationsCount: done.sandboxViolationsCount,
+        ...((outcome.kind !== "verdict" || outcome.verdict.decision === "ask") && { escalatedTo: escalationMode }),
         outcome: outcome.kind === "verdict" ? outcome.verdict.decision : outcome.kind,
         ...(outcome.kind === "verdict" && outcome.verdict.reason && { reason: outcome.verdict.reason }),
         ...(outcome.kind === "error" && { error: outcome.error }),
@@ -298,13 +308,19 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
       })
       if (outcome.kind === "verdict" && outcome.verdict.decision !== "ask") {
         event.effect = outcome.verdict.decision
-        if (outcome.verdict.decision === "deny") event.message = [event.message, `${REVIEW}${why(outcome)}`].filter(Boolean).join("\n")
+        if (outcome.verdict.decision === "deny") event.message = [event.message, `${REVIEW}${why(outcome, timeoutMs)}`].filter(Boolean).join("\n")
         else if (event.source) approved.add(event.source.id)
         return
       }
     } else {
       outcome = { kind: "error", error: `Invalid autoReview configuration: ${truncate(config.message, 50)}` }
-      logReview({ ...base, type: "review", outcome: "error", error: outcome.error, ms: Date.now() - started, rounds: 0 })
+      logReview({ ...reviewFields, escalatedTo: escalationMode, outcome: "error", error: outcome.error, ms: Date.now() - started, rounds: 0 })
+    }
+    const message = [event.message, `${REVIEW}${why(outcome, timeoutMs)}`].filter(Boolean).join("\n")
+    if (escalationMode === "deny") {
+      event.effect = "deny"
+      event.message = message
+      return
     }
     // The prompt shows why the review left it to the user, on a line of its own
     // with a marked label: the message is plain text.
@@ -312,7 +328,6 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
     const receipt = Promise.withResolvers<void>()
     // A rejection may end assert before the receipt is awaited.
     void receipt.promise.catch(() => {})
-    const message = [event.message, outcome && `${REVIEW}${why(outcome)}`].filter(Boolean).join("\n")
     // T3 Code's card draws the action itself when the request has no resources,
     // so the action takes the resources' place there; the real targets stay in
     // the receipt either way.

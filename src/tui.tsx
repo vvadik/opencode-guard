@@ -1,5 +1,6 @@
 import { Plugin } from "@opencode/plugin/tui"
-import { For } from "solid-js"
+import { jsx } from "@opentui/solid/jsx-runtime"
+import { createComponent, For } from "solid-js"
 
 /** The left edge OpenCode's own question cards draw: one heavy bar, nothing else. */
 const EDGE = { topLeft: "", bottomLeft: "", vertical: "┃", topRight: "", bottomRight: "", horizontal: " ", bottomT: "", topT: "", cross: "", leftT: "", rightT: "" }
@@ -25,25 +26,26 @@ export default Plugin.define({
       })
     context.ui.slot({
       append: "session.composer.top",
-      render: ({ sessionID }) => (
-        <For each={explanations(sessionID)}>
-          {(explanation) => (
-            <box
-              backgroundColor={theme.background.raised.base}
-              border={["left"]}
-              borderColor={theme.background.action.primary.focused}
-              customBorderChars={EDGE}
-              paddingLeft={2}
-              paddingRight={3}
-              paddingTop={1}
-              flexDirection="row"
-              gap={1}
-            >
-              <text fg={theme.text.base}>{explanation}</text>
-            </box>
-          )}
-        </For>
-      ),
+      // Use explicit runtime imports so OpenCode can resolve the same JSX
+      // runtime for local source and for a package installed in node_modules.
+      render: ({ sessionID }) => createComponent(For, {
+        get each() { return explanations(sessionID) },
+        children: (explanation: string) => jsx("box", {
+          get backgroundColor() { return theme.background.raised.base },
+          border: ["left"],
+          get borderColor() { return theme.background.action.primary.focused },
+          customBorderChars: EDGE,
+          paddingLeft: 2,
+          paddingRight: 3,
+          paddingTop: 1,
+          flexDirection: "row",
+          gap: 1,
+          children: jsx("text", {
+            get fg() { return theme.text.base },
+            children: explanation,
+          }),
+        }),
+      }),
     })
   },
 })

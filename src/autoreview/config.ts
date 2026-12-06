@@ -10,6 +10,8 @@ export interface ModelRef {
 /** The autoReview section: the model that reviews a request before it prompts, and the user's rules it reviews under. */
 export interface AutoReviewConfig {
   readonly model: ModelRef
+  readonly escalationMode: "ask" | "deny"
+  readonly timeoutMs: number
   /** The user's rules, its lines joined. */
   readonly policy: string
   /** True for a shell command the user has declared to speak for them: what it prints are the user's answers. */
@@ -80,11 +82,19 @@ export function commandMatcher(patterns: readonly string[], home = homedir()): (
 }
 
 /** The section as read from the config file, or undefined when it is off; throws when it is on but unusable, so callers ask as before. */
+export const REVIEW_TIMEOUT_MS = 60_000
+
+export function readEscalationMode(rawSection: unknown): "ask" | "deny" {
+  return atPath(rawSection, "escalationMode") === "deny" ? "deny" : "ask"
+}
+
 export function loadAutoReview(autoReview: unknown): AutoReviewConfig | undefined {
   if (autoReview === undefined) return undefined
   if (typeof autoReview !== "object" || autoReview === null || Array.isArray(autoReview)) throw new Error("autoReview must be an object")
-  const { enabled, model, variant, policy, answerSources } = autoReview as Record<string, unknown>
+  const { enabled, model, variant, policy, answerSources, escalationMode, timeoutMs = REVIEW_TIMEOUT_MS } = autoReview as Record<string, unknown>
   if (enabled !== true) return undefined
+  if (escalationMode !== undefined && escalationMode !== "ask" && escalationMode !== "deny") throw new Error('autoReview.escalationMode must be "ask" or "deny"')
+  if (typeof timeoutMs !== "number" || !Number.isInteger(timeoutMs) || timeoutMs < 5_000 || timeoutMs > 600_000) throw new Error("autoReview.timeoutMs must be an integer from 5000 to 600000")
   if (typeof model !== "string" || !/^[^/]+\/.+/.test(model)) throw new Error('autoReview.model must look like "provider/model"')
   if (variant !== undefined && (typeof variant !== "string" || variant === "")) throw new Error("autoReview.variant must be a variant name")
   if (!Array.isArray(policy) || policy.length === 0 || !policy.every((line) => typeof line === "string")) throw new Error("autoReview.policy must be a list of lines")
@@ -93,6 +103,8 @@ export function loadAutoReview(autoReview: unknown): AutoReviewConfig | undefine
   }
   const slash = model.indexOf("/")
   return {
+    escalationMode: readEscalationMode(autoReview),
+    timeoutMs,
     model: { providerID: model.slice(0, slash), id: model.slice(slash + 1), ...(variant !== undefined && { variant }) },
     policy: policy.join("\n"),
     answerSource: commandMatcher((answerSources as unknown[] | undefined ?? []).filter((source): source is string => typeof source === "string")),

@@ -37,11 +37,27 @@ function runtimeKeys(): Set<string> {
 export function sandboxConfig(sandbox: SandboxSection, workspace: string): SandboxRuntimeConfig {
   const keys = runtimeKeys()
   const shared = Object.fromEntries(Object.entries(sandbox).filter(([key]) => keys.has(key) && key !== "network" && key !== "filesystem"))
+  for (const [name, section, lists] of [
+    ["filesystem", sandbox.filesystem, ["allowRead", "denyRead", "allowWrite", "denyWrite"]],
+    ["network", sandbox.network, ["allowedDomains", "deniedDomains"]],
+  ] as const) {
+    if (section === undefined) continue
+    if (typeof section !== "object" || section === null || Array.isArray(section)) throw new Error(`sandbox.${name} must be an object`)
+    for (const key of lists) {
+      const value = (section as Record<string, unknown>)[key]
+      if (value !== undefined && (!Array.isArray(value) || !value.every((item) => typeof item === "string"))) {
+        throw new Error(`sandbox.${name}.${key} must be a list of strings`)
+      }
+    }
+  }
   const fs = sandbox.filesystem ?? {}
-  const network = sandbox.network ?? {}
+  const { unrestricted, ...network } = sandbox.network ?? {}
+  if ("httpProxyPort" in network || "socksProxyPort" in network) throw new Error("sandbox.network does not accept external proxy ports")
+  if (unrestricted !== undefined && typeof unrestricted !== "boolean") throw new Error("sandbox.network.unrestricted must be a boolean")
+  if (unrestricted && ("allowedDomains" in network || "deniedDomains" in network)) throw new Error("sandbox.network.unrestricted cannot be combined with domain rules")
   const config = SandboxRuntimeConfigSchema.parse({
     ...shared,
-    network: { allowedDomains: [], deniedDomains: [], ...network },
+    network: { allowedDomains: [], deniedDomains: [], ...network, strictAllowlist: true },
     filesystem: {
       allowRead: fs.allowRead ?? [],
       denyRead: [...(fs.denyRead ?? []), ...claudeUnreadable()],
@@ -51,7 +67,7 @@ export function sandboxConfig(sandbox: SandboxSection, workspace: string): Sandb
   })
   // Without allowedDomains sandbox-runtime leaves the network unrestricted, with
   // no proxy; its schema still asks for the key, so it goes after parsing.
-  if (!("allowedDomains" in network)) delete (config.network as Partial<typeof config.network>).allowedDomains
+  if (unrestricted) delete (config.network as Partial<typeof config.network>).allowedDomains
   return config
 }
 
@@ -62,8 +78,8 @@ let applied = ""
 /**
  * One sandbox-runtime per process, shared by every session in it: the network
  * part (its proxy, when allowedDomains restricts the network) is process-wide,
- * the filesystem part goes with each command. Through the proxy, destinations
- * neither list decides are allowed, and deniedDomains still applies. The
+ * the filesystem part goes with each command. The proxy refuses destinations
+ * outside the allowlist. The
  * command's denials are logged under `commandId` (see denials.ts).
  */
 export async function wrapCommand(command: string, shell: string, config: SandboxRuntimeConfig, commandId: string): Promise<string> {
@@ -71,7 +87,7 @@ export async function wrapCommand(command: string, shell: string, config: Sandbo
   if (!ready) {
     // initialize() ignores its config when sandbox-runtime is already set up,
     // as after OpenCode reloads this plugin, so the config is applied below.
-    ready = SandboxManager.initialize(config, async () => true).catch((error) => {
+    ready = SandboxManager.initialize(config, async () => false).catch((error) => {
       ready = undefined
       throw error
     })

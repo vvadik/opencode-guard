@@ -2,10 +2,34 @@ import { createHash } from "node:crypto"
 import { appendFileSync, mkdirSync, readFileSync, readdirSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
+import { resolvePackageRoot } from "../package-root.ts"
 
 export const fingerprint = (text: string): string => createHash("sha256").update(text).digest("hex").slice(0, 16)
 /** A source fingerprint distinguishes working copies without requiring git or a clean checkout. */
-export const reviewRevision = fingerprint([readFileSync(join(import.meta.dir, "../index.ts"), "utf8"), ...readdirSync(import.meta.dir).filter((file) => file.endsWith(".ts")).sort().map((file) => readFileSync(join(import.meta.dir, file), "utf8"))].join("\n"))
+export function computeReviewRevision(metaUrl = import.meta.url): string {
+  const hash = createHash("sha256").update("opencode-guard")
+  const read = (file: string) => {
+    try { hash.update(readFileSync(file)) } catch { /* A partial install still has a revision. */ }
+  }
+  const file = fileURLToPath(metaUrl)
+  const directory = dirname(file)
+  if (file.endsWith(".ts")) {
+    read(join(directory, "../index.ts"))
+    try {
+      for (const entry of readdirSync(directory).filter((entry) => entry.endsWith(".ts")).sort()) read(join(directory, entry))
+    } catch { /* The source directory may no longer exist. */ }
+  } else {
+    read(file)
+    try {
+      const { version } = JSON.parse(readFileSync(join(resolvePackageRoot(metaUrl), "package.json"), "utf8"))
+      if (typeof version === "string") hash.update(version)
+    } catch { /* The bundle is enough for a fingerprint. */ }
+  }
+  return hash.digest("hex").slice(0, 16)
+}
+
+export const reviewRevision = computeReviewRevision()
 
 /**
  * The review log: one JSON line per review, so which model reaches a verdict,
