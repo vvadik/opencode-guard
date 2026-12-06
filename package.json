@@ -1,0 +1,50 @@
+{
+  "name": "opencode-guard",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./dist/index.js",
+    "./server": "./dist/index.js",
+    "./tui": "./dist/tui.tsx",
+    "./package.json": "./package.json"
+  },
+  "dependencies": {
+    "@anthropic-ai/sandbox-runtime": "0.0.78",
+    "@opencode/core": "2.3.2",
+    "@opencode/schema": "2.3.2"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "2.3.2",
+    "@opencode/theme": "2.3.2",
+    "@opentui/core": "0.8.4",
+    "@opentui/solid": "0.8.4",
+    "bun-types": "^1.4.3",
+    "effect": "4.1.0",
+    "solid-js": "1.9.20",
+    "typescript": "^7.0.2"
+  },
+  "main": "./dist/index.js",
+  "oc-plugin": [
+    "server",
+    "tui"
+  ],
+  "bin": {
+    "opencode-guard": "./dist/cli.js"
+  },
+  "files": [
+    "dist/",
+    "bin/",
+    "README.md",
+    "README.zh-CN.md"
+  ],
+  "peerDependencies": {
+    "@opencode/plugin": ">=2.3.2",
+    "effect": "^4.1.0"
+  },
+  "overrides": {
+    "babel-preset-solid": "1.9.15",
+    "cross-spawn": "7.1.1",
+    "ws": "8.23.1"
+  }
+}
