@@ -20,7 +20,7 @@ import { setupSandbox } from "./sandbox/index.ts"
  * its request carries the agent's explanation by the time auto review sees it,
  * and the reviewer kept away from what the sandbox keeps unreadable.
  */
-export async function setup(ctx: Plugin.Context, requests: Pick<AutoReviewOptions, "generate" | "context"> = {}) {
+export async function setup(ctx: Plugin.Context, requests: Pick<AutoReviewOptions, "generate" | "context" | "sessionInfo"> = {}) {
   // Only the session's own directory: the project directory is the enclosing
   // git root, which can be far wider (a home directory kept in git).
   const workspace = ctx.location.directory
@@ -39,6 +39,7 @@ export default EffectPlugin.define({
     yield* fromPromise(Plugin.define({ id: "opencode-guard", setup: (ctx) => setup(ctx, {
       generate: (input, signal) => run(host.generate.text({ prompt: input.prompt, model: modelRef(input.model) }), { signal }),
       context: (sessionID, signal) => run(host.session.context({ sessionID: Session.ID.make(sessionID) }), { signal }),
+      sessionInfo: (sessionID, signal) => run(host.session.get({ sessionID: Session.ID.make(sessionID) }), { signal }),
     }) })).effect(host)
   }),
 })

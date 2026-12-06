@@ -13,6 +13,7 @@ test("the actual plugin entry interrupts the host Effect, even though the Promis
   spies.push(spyOn(config, "readConfigFile").mockImplementation(() => ({ sandbox: {}, autoReview: { enabled: true, model: "p/m", policy: ["read only"] } })), spyOn(review, "withTimeout").mockImplementation((run) => timeout(run, 20)))
   let interrupted = false
   let started = false
+  let prompt = ""
   let evaluate!: (event: unknown) => Effect.Effect<void>
   const registration = Effect.succeed({ dispose: Effect.void })
   const asked = Promise.withResolvers<any>()
@@ -30,13 +31,20 @@ test("the actual plugin entry interrupts the host Effect, even though the Promis
       yield { id: "evt_replied", created: Date.now(), type: "permission.replied", data: { sessionID: request.sessionID, requestID: "per_cancel", reply: "once" } }
     })(), (error) => error) },
     storage: { scan: () => Effect.succeed({ entries: [] }) },
-    session: new Proxy({ context: () => Effect.succeed([{ type: "user", text: "read" }]) }, { get: (target, name) => name in target ? target[name as keyof typeof target] : unused }),
-    generate: { text: () => Effect.sync(() => { started = true }).pipe(Effect.andThen(Effect.never), Effect.onInterrupt(() => Effect.sync(() => { interrupted = true }))) },
+    session: new Proxy({
+      get: ({ sessionID }: { sessionID: string }) => Effect.succeed({ id: sessionID, parentID: "ses_parent" }),
+      context: () => Effect.succeed([{ type: "user", text: "read" }]),
+    }, { get: (target, name) => name in target ? target[name as keyof typeof target] : unused }),
+    generate: { text: (input: { prompt: string }) => Effect.sync(() => {
+      started = true
+      prompt = input.prompt
+    }).pipe(Effect.andThen(Effect.never), Effect.onInterrupt(() => Effect.sync(() => { interrupted = true }))) },
   }, { get: (target, name) => name in target ? target[name as keyof typeof target] : unused })
   await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
     yield* plugin.effect(host)
     yield* evaluate({ sessionID: "ses_test_cancellation", action: "edit", resources: ["/outside"], effect: "ask" })
   })))
   expect(started).toBe(true)
+  expect(prompt).toContain('{"child_prompt":"read"}')
   expect(interrupted).toBe(true)
 })

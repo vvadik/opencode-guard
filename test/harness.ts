@@ -124,7 +124,8 @@ export function harness(options: { reply?: () => Promise<string>; answer?: Answe
     shell: { hook: hook("shell") },
     permission: { hook: hook("permission"), assert: (input: Request) => request(input) },
     session: {
-      context: async () => [
+      get: async ({ sessionID }: { sessionID: string }): Promise<{ id: string; parentID?: string; fork?: object }> => ({ id: sessionID }),
+      context: async (_input?: { sessionID: string }) => [
         { type: "assistant", id: "m1", content: [{ type: "text", text: "Shall I check the PID?" }] },
         { type: "user", id: "m2", text: "yes, go ahead" },
         { type: "assistant", id: "m3", content: [{ type: "tool", id: call?.id, name: "shell", state: { status: "running", input: call?.input } }] },

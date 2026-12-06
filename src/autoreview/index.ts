@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto"
 import type { Plugin } from "@opencode/plugin"
 import type { PermissionEvaluation } from "@opencode/plugin/promise/permission"
+import type { Session } from "@opencode/schema/session"
 import type { ShellReview } from "../sandbox/escape.ts"
 import { atPath, type AutoReviewConfig, type ModelRef, loadAutoReview, readEscalationMode } from "./config.ts"
 import { words } from "./i18n.ts"
@@ -54,6 +55,7 @@ export interface AutoReviewOptions {
   /** Effect-backed generation, since OpenCode's Promise adapter ignores request cancellation. */
   readonly generate?: (input: { prompt: string; model: ModelRef }, signal: AbortSignal) => Promise<{ text: string }>
   readonly context?: (sessionID: string, signal: AbortSignal) => Promise<readonly unknown[]>
+  readonly sessionInfo?: (sessionID: string, signal: AbortSignal) => Promise<Pick<Session.Info, "id" | "parentID" | "fork">>
   /** How T3's thread mode is read; tests replace T3's state database. */
   readonly t3Mode?: (sessionID: string) => T3ThreadMode | Promise<T3ThreadMode>
 }
@@ -213,7 +215,15 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
         // The call is already in the session's messages; it goes last, as the action.
         stats.phase = "context"
         phaseStarted = Date.now()
-        const messages = options.context ? await options.context(event.sessionID, signal) : await ctx.session.context({ sessionID: event.sessionID }, { signal }) as readonly unknown[]
+        const sessionInfo = async () => {
+          try {
+            return await (options.sessionInfo ? options.sessionInfo(event.sessionID, signal) : ctx.session.get({ sessionID: event.sessionID }, { signal }))
+          } catch { return undefined }
+        }
+        const [messages, session] = await Promise.all([
+          options.context ? options.context(event.sessionID, signal) : ctx.session.context({ sessionID: event.sessionID }, { signal }),
+          sessionInfo(),
+        ])
         checkDeadline()
         const permissions = await rememberedPermissions(ctx.storage, event.sessionID, checkDeadline)
         checkDeadline()
@@ -230,7 +240,10 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
           if (denyRead !== undefined) given = instructions(workspace, denyRead, { project: ctx.location.project.directory })
         } catch { /* Continue review without files when the read policy is unavailable. */ }
         checkDeadline()
-        const entries = transcriptEntries(messages, event.source?.id, config.answerSource, config.toolAnswers, config.messageAnswers)
+        const chatSource = session?.id !== event.sessionID ? "unverified_prompt"
+          : session.parentID !== undefined ? "child_prompt"
+          : session.fork !== undefined ? "fork" : "user"
+        const entries = transcriptEntries(messages, event.source?.id, config.answerSource, config.toolAnswers, config.messageAnswers, chatSource)
         sandboxViolationsCount = entries.reduce((count, entry) => count + (entry.sandboxViolationsCount ?? 0), 0)
         const prompt = reviewPrompt({
           policy: config.policy,
