@@ -265,8 +265,13 @@ export async function setupSandbox(ctx: Plugin.Context, options: SandboxOptions)
       const run = runs.get(key)
       if (run) return { observed_input: run.input, native_invocation: run.invocation?.() ?? null }
     },
-    /** The paths the sandbox keeps unreadable; throws when its settings cannot be read. */
-    unreadable: (): readonly string[] => config().filesystem.denyRead,
+    /** Deny rules and credential paths the reviewer cannot read in their original form. */
+    unreadable: () => {
+      const { filesystem, credentials } = config()
+      // The runtime treats denied paths as denyRead rules and masked paths as literal files.
+      return [...filesystem.denyRead, ...(credentials?.files ?? []).map(({ mode, path }) =>
+        mode === "mask" ? { literal: path } : path)]
+    },
     writeScope: () => {
       const { allowWrite, denyWrite } = config().filesystem
       return { allowWrite, denyWrite }

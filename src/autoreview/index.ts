@@ -5,7 +5,7 @@ import type { ShellReview } from "../sandbox/escape.ts"
 import { atPath, type AutoReviewConfig, type ModelRef, loadAutoReview, readEscalationMode } from "./config.ts"
 import { words } from "./i18n.ts"
 import { logReview, type PermissionDecision, type ReviewStats } from "./log.ts"
-import { look } from "./look.ts"
+import { look, type ReadRule } from "./look.ts"
 import { isRememberPattern, memoryPrefix, rememberedPermissions, rememberPattern } from "./memory.ts"
 import { Processes } from "./processes.ts"
 import { type T3ThreadMode, t3ThreadMode } from "./t3.ts"
@@ -47,7 +47,7 @@ export interface AutoReviewOptions {
   /** The `autoReview` section of the plugin's config, read on every request so edits apply at once. */
   readonly section: () => unknown
   /** Paths the reviewer must not read. If absent or throwing, file access is unavailable. */
-  readonly unreadable?: () => readonly string[]
+  readonly unreadable?: () => readonly ReadRule[]
   /** The runtime's filesystem settings, as facts rather than additional permission. */
   readonly writeScope?: () => WriteScope
   readonly shellReview?: (event: PermissionEvaluation) => ShellReview | undefined

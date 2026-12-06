@@ -6,7 +6,7 @@ import { resolveConfigDir } from "../config.ts"
 import { observedShellInput, type ShellReview } from "../sandbox/escape.ts"
 import { boundedViolations, SANDBOX_VIOLATIONS } from "../sandbox/violations.ts"
 import { atPath, type MessageAnswerSource, type ToolAnswerSource } from "./config.ts"
-import { type Lookup, parseLookups, READ_BYTES, readBytes, resolveReadablePath } from "./look.ts"
+import { type Lookup, parseLookups, READ_BYTES, type ReadRule, readBytes, resolveReadablePath } from "./look.ts"
 
 /**
  * The auto review itself, a simplified Claude Code local auto-mode classifier: one
@@ -284,7 +284,7 @@ function userInstructionPath(globalPath: string, cwd: string, project: string): 
 }
 
 /** Collect the global AGENTS.md and the files from the workspace up to home. */
-export function instructions(cwd: string, denyRead: readonly string[], options: { home?: string; project?: string } = {}): Instruction[] {
+export function instructions(cwd: string, denyRead: readonly ReadRule[], options: { home?: string; project?: string } = {}): Instruction[] {
   const home = options.home ?? homedir()
   const globalPath = join(resolveConfigDir(options.home === undefined ? process.env : {}, home), "AGENTS.md")
   const userPath = userInstructionPath(globalPath, cwd, options.project ?? cwd)

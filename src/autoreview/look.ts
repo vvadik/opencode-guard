@@ -56,12 +56,15 @@ export function parseLookups(text: string, strict = false): Lookup[] {
   return lookups
 }
 
+/** A sandbox deny pattern or the literal path of a masked credential file. */
+export type ReadRule = string | { readonly literal: string }
+
 export interface LookOptions {
   /** Where relative paths start: the session's directory. */
   readonly cwd: string
   readonly home?: string
   /** Paths kept unreadable. The runtime anchors relative rules at the process cwd. */
-  readonly denyRead: readonly string[]
+  readonly denyRead: readonly ReadRule[]
   readonly process?: (pid: number) => string
 }
 
@@ -89,8 +92,8 @@ function real(path: string): string | undefined {
 /** True when `path` is kept unreadable: under a denied path, or matching a denied glob. */
 function denied(path: string, options: LookOptions): boolean {
   return options.denyRead.some((entry) => {
-    const rule = removeTrailingGlobSuffix(entry)
-    const glob = containsGlobChars(rule)
+    const rule = typeof entry === "string" ? removeTrailingGlobSuffix(entry) : entry.literal
+    const glob = typeof entry === "string" && containsGlobChars(rule)
     const target = normalizePathForSandbox(options.home === undefined ? rule : expandHome(rule, options.home), { literal: !glob })
     if (glob) return new RegExp(denyGlobRegex(target)).test(path)
     const resolved = real(target) ?? target

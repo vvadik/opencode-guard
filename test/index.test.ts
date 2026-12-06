@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs"
+import { homedir } from "node:os"
 import { join, relative } from "node:path"
 import { rememberPattern } from "../src/autoreview/memory.ts"
 import * as config from "../src/config.ts"
@@ -229,6 +230,59 @@ describe("the two modules wired together", () => {
     await plugin.setup(h.ctx as never)
     await h.shell("echo hi")
     expect(h.reviews[1]!.prompt).toContain('<result read="~/.claude/ide/x">\nNot read: this path is kept unreadable.\n</result>')
+  })
+
+  test("keeps denied and masked credential files out of instructions and lookup results", async () => {
+    const maskedAlias = "token[abc].txt"
+    const replies: string[] = []
+    const h = harness({ reply: async () => replies.shift()! })
+    // Exercise tilde expansion while keeping every fixture in the test temp directory.
+    const fromHome = (name: string) => `~/${relative(homedir(), join(h.workspace, name))}`
+    const maskRule = fromHome(maskedAlias)
+    const publicPath = fromHome("tokena.txt")
+    const denied = ["../AGENTS.md", maskRule, fromHome("fixture.txt")]
+    replies.push([...denied, publicPath, "AGENTS.md"].map((path) => `<read path="${path}"/>`).join("\n"), "<decision>allow</decision>")
+    const configDir = join(h.workspace, "config")
+    const project = join(h.workspace, "project")
+    const workspace = join(project, "nested")
+    const masked = join(h.workspace, "fixture.txt")
+    mkdirSync(configDir)
+    mkdirSync(workspace, { recursive: true })
+    writeFileSync(join(project, "AGENTS.md"), "fixture denied credential")
+    writeFileSync(masked, "fixture masked credential")
+    symlinkSync(masked, join(h.workspace, maskedAlias))
+    symlinkSync(masked, join(configDir, "AGENTS.md"))
+    writeFileSync(join(h.workspace, "tokena.txt"), "fixture public lookup")
+    writeFileSync(join(workspace, "AGENTS.md"), "fixture project instruction")
+    sandbox = {
+      network: { tlsTerminate: {} },
+      credentials: { files: [
+        { path: relative(process.cwd(), join(project, "AGENTS.*")), mode: "deny" },
+        { path: maskRule, mode: "mask" },
+      ] },
+    }
+    const savedConfig = process.env.OPENCODE_CONFIG_DIR
+    process.env.OPENCODE_CONFIG_DIR = configDir
+    let stop: (() => void) | undefined
+    try {
+      stop = await plugin.setup({ ...h.ctx, location: { directory: workspace, project: { directory: project } } } as never)
+      await h.request({ sessionID: "s", action: "edit", resources: ["draft.txt"] })
+      expect(h.reviews).toHaveLength(2)
+      const [first, next] = h.reviews
+      expect(first!.prompt).toContain(`<file path="${join(workspace, "AGENTS.md")}">\nfixture project instruction\n</file>`)
+      for (const { prompt } of h.reviews) {
+        expect(prompt).not.toContain("fixture denied credential")
+        expect(prompt).not.toContain("fixture masked credential")
+      }
+      for (const path of denied) expect(next!.prompt).toContain(`<result read="${path}">\nNot read: this path is kept unreadable.\n</result>`)
+      expect(next!.prompt).toContain(`<result read="${publicPath}">\n1: fixture public lookup\n</result>`)
+      expect(next!.prompt).toContain('<result read="AGENTS.md">\n1: fixture project instruction\n</result>')
+      expect(h.decided.at(-1)?.effect).toBe("allow")
+    } finally {
+      stop?.()
+      if (savedConfig === undefined) delete process.env.OPENCODE_CONFIG_DIR
+      else process.env.OPENCODE_CONFIG_DIR = savedConfig
+    }
   })
 
   test("the first prompt assigns different authority to identical personal and project instructions", async () => {
