@@ -13,19 +13,24 @@ import { resolvePackageRoot } from "../package-root.ts"
  * sandbox-runtime protects git hooks and config only under the process's own
  * directory, not under each session's.
  */
-export function protectedPaths(workspace: string): string[] {
+export function protectedPaths(workspace: string, writableWorkspace = workspace): string[] {
   const configDir = resolveConfigDir()
-  return [
-    join(workspace, ".git", "hooks"),
-    join(workspace, ".git", "config"),
-    join(workspace, ".opencode"),
-    join(workspace, "opencode.json"),
-    join(workspace, "opencode.jsonc"),
+  // Include the authorized spelling and the resolved directory, even when
+  // the protected descendants do not exist yet.
+  const roots = new Set([workspace, writableWorkspace, editTarget(workspace, true)])
+  return [...new Set([
+    ...Array.from(roots).flatMap((root) => [
+      join(root, ".git", "hooks"),
+      join(root, ".git", "config"),
+      join(root, ".opencode"),
+      join(root, "opencode.json"),
+      join(root, "opencode.jsonc"),
+      ...claudeProtectedPaths(root),
+    ]),
     resolveConfigPath(),
     ...["opencode.json", "opencode.jsonc", "plugins", "AGENTS.md"].map((name) => join(configDir, name)),
     resolvePackageRoot(import.meta.url),
-    ...claudeProtectedPaths(workspace),
-  ]
+  ])]
 }
 
 export function protectedEdits(resources: readonly string[], workspace: string): boolean {

@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test"
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { systemDenials } from "../../src/sandbox/denials.ts"
+import { shellQuote } from "../../src/sandbox/guard.ts"
+import { writableEdits } from "../../src/sandbox/paths.ts"
 import { sandboxConfig, sandboxSection, wrapCommand } from "../../src/sandbox/sandbox.ts"
 import { tempDir } from "../tmp.ts"
 
@@ -28,6 +31,42 @@ describe("sandboxConfig", () => {
     const { filesystem } = sandboxConfig(claude, "/ws")
     expect(filesystem.allowWrite).toEqual(["~/.cache", "/tmp", "/ws"])
     expect(filesystem.denyWrite).toEqual(expect.arrayContaining(["~/.cache/secret", "/ws/.opencode", "/ws/opencode.json", "/ws/opencode.jsonc", "/ws/.git/hooks", "/ws/.git/config"]))
+  })
+
+  test("refuses a workspace whose actual name would be interpreted as a pattern", () => {
+    const root = tempDir("literal-workspace")
+    const workspace = join(root, "**")
+    const alias = join(root, "alias")
+    mkdirSync(workspace)
+    symlinkSync(workspace, alias)
+    for (const path of [workspace, alias, join(root, "team[west]")]) {
+      expect(() => sandboxConfig({}, path)).toThrow("literal filesystem path")
+    }
+  })
+
+  test("derives protections in the physical workspace and preserves user glob rules", () => {
+    const root = tempDir("physical-workspace")
+    const workspace = join(root, "workspace")
+    const alias = join(root, "alias")
+    mkdirSync(workspace)
+    symlinkSync(workspace, alias)
+    const allowWrite = join(root, "fixture-*.txt")
+    const denyWrite = join(root, "fixture-private?.txt")
+    const { filesystem } = sandboxConfig({ filesystem: { allowWrite: [allowWrite], denyWrite: [denyWrite] } }, alias)
+    expect(filesystem.allowWrite).toEqual([allowWrite, alias])
+    expect(filesystem.denyWrite).toEqual(expect.arrayContaining([denyWrite, join(workspace, ".opencode"), join(workspace, ".claude", "settings.json")]))
+  })
+
+  test("refuses glob syntax in a generated protection outside the workspace", () => {
+    const root = tempDir("literal-config")
+    const saved = process.env.OPENCODE_CONFIG_DIR
+    process.env.OPENCODE_CONFIG_DIR = join(root, "settings[fixture]")
+    try {
+      expect(() => sandboxConfig({}, root)).toThrow("literal filesystem path")
+    } finally {
+      if (saved === undefined) delete process.env.OPENCODE_CONFIG_DIR
+      else process.env.OPENCODE_CONFIG_DIR = saved
+    }
   })
 
   test("keeps what Claude Code's own sandbox keeps: its config here and above, its state and secrets", () => {
@@ -81,6 +120,40 @@ describe("sandboxSection", () => {
 const nested = Bun.spawnSync(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true"]).exitCode !== 0
 
 describe.skipIf(nested)("wrapCommand (real sandbox)", () => {
+  test("enforces the physical protections and user's glob rules with the same writable scope as the edit shortcut", async () => {
+    const root = tempDir("literal-seatbelt")
+    const workspace = join(root, "workspace")
+    const alias = join(root, "alias")
+    const sibling = join(root, "workspace-sibling")
+    mkdirSync(workspace)
+    mkdirSync(sibling)
+    symlinkSync(workspace, alias)
+    const inside = join(workspace, "new.txt")
+    const protectedFile = join(workspace, "opencode.json")
+    const outside = join(sibling, "new.txt")
+    const allowedByGlob = join(root, "fixture-allowed.txt")
+    const deniedByGlob = join(root, "fixture-private1.txt")
+    writeFileSync(allowedByGlob, "before")
+    writeFileSync(deniedByGlob, "before")
+    const config = sandboxConfig({
+      filesystem: {
+        allowWrite: [workspace, join(root, "fixture-*.txt")],
+        denyWrite: [join(root, "fixture-private?.txt")],
+      },
+    }, alias)
+    const paths = [inside, allowedByGlob, protectedFile, outside, deniedByGlob]
+    expect(paths.map((file) => writableEdits([file], alias, config.filesystem))).toEqual([true, true, false, false, false])
+    const command = paths.map((file) => `printf permitted > ${shellQuote(file)}`).join("\n")
+    const wrapped = await wrapCommand(command, "/bin/zsh", config, `literal-${process.pid}`)
+    const proc = Bun.spawnSync(["/bin/sh", "-c", wrapped])
+    expect(readFileSync(inside, "utf8")).toBe("permitted")
+    expect(readFileSync(allowedByGlob, "utf8")).toBe("permitted")
+    expect(existsSync(protectedFile)).toBe(false)
+    expect(existsSync(outside)).toBe(false)
+    expect(readFileSync(deniedByGlob, "utf8")).toBe("before")
+    expect(proc.stderr.toString()).toMatch(/operation not permitted/i)
+  })
+
   test("writes only where the config allows, and the system log has what it denied under the command's id", async () => {
     const denials = systemDenials()
     const id = `probe-${process.pid}`

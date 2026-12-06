@@ -18,6 +18,8 @@
 
 可写的工作区只有会话自己的目录，不是 OpenCode 的项目目录：后者是所在 git 仓库的根，可能大得多。
 
+沙箱库用字符串接收文件路径，其中的 `*`、`?`、`[` 和 `]` 会被当作 glob 语法。如果工作区或 guard 自动生成的受保护路径含有这些字符，guard 会报告该路径、拒绝执行 shell 命令，并停用可写路径的编辑免审。用户在 `sandbox.filesystem` 中显式配置的 glob 规则照常生效。
+
 要让 `edit`、`write` 和 `patch` 共用这份可写范围，在 `opencode-guard.json` 中设置 `sandbox.autoAllowEditInWritablePaths: true`（默认关闭）。路径仍只写在 `sandbox.filesystem.allowWrite` 和 `denyWrite`，不必再维护一份 `edit` 放行名单。插件每次请求重读：OpenCode 判为“问”时，只有全部目标的真实路径都在有效可写范围内，且不在显式及内置拒写范围内，才跳过卡片和审查模型。OpenCode 明确配置的 `deny` 仍然拒绝。混合补丁、无效配置、无法解析的链接、硬链接文件及范围外路径沿用原有许可处理；原本已被 OpenCode 放行的请求也保持原判定。这是许可层的免审，文件工具仍未运行在系统沙箱中。
 
 ```json

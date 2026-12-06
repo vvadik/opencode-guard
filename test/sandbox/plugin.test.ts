@@ -454,6 +454,23 @@ describe("sandbox module", () => {
     expect(h.prompts).toHaveLength(3)
   })
 
+  test("refuses a glob-shaped workspace before shell execution and skips the edit shortcut", async () => {
+    const h = harness()
+    const workspace = join(h.workspace, "**")
+    const sibling = join(h.workspace, "sibling")
+    mkdirSync(workspace)
+    mkdirSync(sibling)
+    const section = () => ({ autoAllowEditInWritablePaths: true })
+    const denials = { watch: () => {}, seen: () => [], release: () => {} }
+    await setupSandbox(h.ctx as never, { workspace, section, denials })
+    const marker = join(sibling, "fixture.txt")
+    const result = await h.shell(`echo fixture > ${shellQuote(marker)}`, "Write a fixture marker.", { unsandboxed: false })
+    expect(result.content).toContain("literal filesystem path")
+    expect(existsSync(marker)).toBe(false)
+    await h.request({ sessionID: "s", action: "edit", resources: [marker] })
+    expect(h.prompts.map(({ request }) => request.action)).toEqual(["edit"])
+  })
+
   test("protects the active global config and the loaded plugin even with an allow rule", async () => {
     const config = tempDir("global-config")
     const saved = process.env.OPENCODE_CONFIG_DIR
