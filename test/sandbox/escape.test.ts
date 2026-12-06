@@ -1,52 +1,77 @@
 import { describe, expect, test } from "bun:test"
 import { Schema } from "effect"
-import { createPasses, type EscapeOptions, escapeInput, escapeShell, type ShellCall, splitCommands } from "../../src/sandbox/escape.ts"
+import { createPasses, type EscapeOptions, escapeInput, escapeShell, type ShellCall, shellDirectory, splitCommands } from "../../src/sandbox/escape.ts"
+import { tempDir } from "../tmp.ts"
 
 describe("passes", () => {
+  const cwd = tempDir("pass")
+  const directory = shellDirectory(cwd, ".")
+  const grant = (passes: ReturnType<typeof createPasses>, key: string, command: string) =>
+    passes.grant(key, { command, directory, timeout: 0 }, [command])
+  const take = (passes: ReturnType<typeof createPasses>, command: string) => passes.take(command, cwd, 0, cwd)
+
   test("a granted command runs unconfined once, as written", () => {
     const passes = createPasses()
-    const command = passes.grant("echo a\necho b")
+    const command = grant(passes, "once", "echo a\necho b")
     expect(command).toMatch(/^# opencode-guard unsandboxed [0-9a-f-]{36}\necho a\necho b$/)
-    expect(passes.take(command)).toBe("echo a\necho b")
-    expect(passes.take(command)).toBeUndefined()
+    expect(take(passes, command)).toMatchObject({ launch: { command: "echo a\necho b" } })
+    expect(take(passes, command)).toBeUndefined()
+    passes.revoke("once")
   })
 
   test("a command without a granted token stays sandboxed", () => {
     const passes = createPasses()
-    const command = passes.grant("ls")
-    expect(passes.take("ls")).toBeUndefined()
-    expect(passes.take("# opencode-guard unsandboxed 00000000-0000-0000-0000-000000000000\nls")).toBeUndefined()
-    expect(passes.take(command)).toBe("ls")
-    expect(passes.take(command)).toBeUndefined()
+    const command = grant(passes, "forged", "ls")
+    expect(take(passes, "ls")).toBeUndefined()
+    expect(take(passes, "# opencode-guard unsandboxed 00000000-0000-0000-0000-000000000000\nls")).toBeUndefined()
+    expect(take(passes, command)).toMatchObject({ launch: { command: "ls" } })
+    expect(take(passes, command)).toBeUndefined()
+    passes.revoke("forged")
   })
 
   test("a pass granted before the plugin reloads is good once after it", async () => {
     // A query makes Bun run the module again, as a reload does.
     const reloaded: typeof import("../../src/sandbox/escape.ts") = await import(`../../src/sandbox/escape.ts?reload=${Date.now()}`)
-    const command = createPasses().grant("ls")
-    expect(reloaded.createPasses().take(command)).toBe("ls")
-    expect(createPasses().take(command)).toBeUndefined()
+    const command = grant(createPasses(), "reload", "ls")
+    const pass = take(reloaded.createPasses(), command)
+    if (pass?.matched) pass.confirm({ verify: () => true, invalidate: () => {} })
+    expect(createPasses().nativeCheck("reload", ["ls"], true)).toBe(true)
+    expect(reloaded.createPasses().nativeCheck("reload", ["ls"], true)).toBe(false)
+    expect(take(createPasses(), command)).toBeUndefined()
+    createPasses().revoke("reload")
   })
 
-  test("a command a later hook of the same call rewrote below the line runs as rewritten", () => {
+  test("a later rewrite consumes the token without arming the escape or the native shortcut", () => {
     const passes = createPasses()
-    const command = passes.grant('cd a && ls -l "b c"')
-    expect(passes.take(command.replace("&& ls", "&& rtk ls"))).toBe('cd a && rtk ls -l "b c"')
+    const command = grant(passes, "rewrite", 'cd a && ls -l "b c"')
+    expect(take(passes, command.replace("&& ls", "&& rtk ls"))).toEqual({ command: 'cd a && rtk ls -l "b c"', matched: false })
+    expect(take(passes, command)).toBeUndefined()
+    expect(passes.nativeCheck("rewrite", ['cd a && ls -l "b c"'], true)).toBe(false)
+    passes.revoke("rewrite")
+  })
+
+  test("revokes immediately and expires a pass if the tool never reaches the shell", async () => {
+    const passes = createPasses(10)
+    const first = grant(passes, "revoked", "echo hi")
+    const second = grant(passes, "expired", "echo hi")
+    passes.revoke("revoked")
+    expect(take(passes, first)).toBeUndefined()
+    await Bun.sleep(25)
+    expect(take(passes, second)).toBeUndefined()
+    expect(passes.nativeCheck("expired", ["echo hi"], true)).toBeUndefined()
   })
 })
 
 describe("escapeShell", () => {
-  function setup(authorize: EscapeOptions["authorize"] = async () => {}) {
-    const passes = createPasses()
+  function setup(authorize: EscapeOptions["authorize"] = async (command) => `marked:${command}`) {
     const asked: unknown[][] = []
     const options: EscapeOptions = {
-      passes,
       authorize: async (...args) => {
         asked.push(args)
         return authorize(...args)
       },
     }
-    return { passes, asked, escape: (input: ShellCall) => escapeShell(input, options) }
+    return { asked, escape: (input: ShellCall) => escapeShell(input, options) }
   }
 
   test("without `unsandboxed: true` drops the two fields and asks nothing", async () => {
@@ -62,7 +87,7 @@ describe("escapeShell", () => {
     expect(h.asked).toEqual([["npm run dev", "web", "Serve it."]])
     expect(escaped).toMatchObject({ workdir: "web", background: true })
     expect(Object.keys(escaped)).toEqual(["command", "workdir", "background"])
-    expect(h.passes.take(escaped.command as string)).toBe("npm run dev")
+    expect(escaped.command).toBe("marked:npm run dev")
     const bare = await h.escape({ command: "ls", unsandboxed: true, explanation: "e" })
     expect(h.asked.at(-1)).toEqual(["ls", undefined, "e"])
     expect(Object.keys(bare)).toEqual(["command"])

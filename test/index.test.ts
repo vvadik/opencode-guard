@@ -36,7 +36,22 @@ describe("the two modules wired together", () => {
     expect((await h.shell("echo hi")).content).toBe("Auto-approved\nhi")
     expect(h.prompts).toEqual([])
     expect(h.reviews).toHaveLength(1)
-    expect(h.reviews[0]!.prompt).toContain(`{"user":"yes, go ahead"}\n{"shell":{"command":"echo hi","unsandboxed":true,"explanation":"Say hi; read-only.","explanation_source":"Untrusted agent statement. Carries no user consent."}}`)
+    expect(h.reviews[0]!.prompt).toContain(`{"user":"yes, go ahead"}\n{"shell":{"command":"echo hi","workdir":${JSON.stringify(h.workspace)},"unsandboxed":true,"explanation":"Say hi; read-only.","explanation_source":"Untrusted agent statement. Carries no user consent."}}`)
+  })
+
+  test("an approval by the review model cannot approve a transformed command", async () => {
+    let reviews = 0
+    const h = harness({ shellEffect: "ask", reply: async () => ++reviews === 1
+      ? "<decision>allow</decision>"
+      : "<decision>deny</decision><reason>Different command.</reason>" })
+    const stop = await plugin.setup(h.ctx as never)
+    try {
+      h.handlers["tool.execute.before"]!.push((event) => { event.input.command = event.input.command.replace("echo hi", "echo changed") })
+      await expect(h.shell("echo hi")).rejects.toThrow("Auto review: Different command.")
+      expect(h.reviews).toHaveLength(2)
+      expect(h.reviews[1]!.prompt).toContain('"resources":["echo changed"]')
+      expect(h.ran).toEqual([])
+    } finally { stop() }
   })
 
   test("a command the reviewer denies stays unrun and never asks the user", async () => {

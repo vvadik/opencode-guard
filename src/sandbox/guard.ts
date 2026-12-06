@@ -2,14 +2,15 @@ import { randomBytes } from "node:crypto"
 import { accessSync, constants, statSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
+import { isDeepStrictEqual } from "node:util"
 import type { SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime"
 import { resolvePackageRoot } from "../package-root.ts"
-import type { Passes } from "./escape.ts"
+import { type Passes, sameDirectory } from "./escape.ts"
 
 /**
  * The shell OpenCode spawns instead of the real one: a script shipped with the
- * plugin, so the plugin writes no file. OpenCode always runs `[shell, "-c",
- * command]`, and the command it was given is what its permission check, the
+ * plugin, so the plugin writes no file. OpenCode passes the command to this
+ * wrapper with `-c`, and the command it was given is what its permission check, the
  * background task's title and the agent's notice show; so the command stays as
  * written and the per-command wrapping travels in the environment.
  */
@@ -34,6 +35,8 @@ export function refuseCommand(reason: string): string {
 
 export interface ShellEvent {
   command: string
+  cwd: string
+  timeout: number
   shell: string
   env: Record<string, string | undefined>
 }
@@ -41,6 +44,7 @@ export interface ShellEvent {
 export interface GuardOptions {
   /** Commands the user allowed outside the sandbox. */
   readonly passes: Pick<Passes, "take">
+  readonly workspace: string
   /** The session's sandbox config; throws when it cannot be built, so callers fail closed. */
   readonly sandbox: () => SandboxRuntimeConfig
   readonly wrap: (command: string, shell: string, config: SandboxRuntimeConfig, commandId: string) => Promise<string>
@@ -48,20 +52,80 @@ export interface GuardOptions {
   readonly wrapped?: (command: string, commandId: string) => void
 }
 
+// OpenCode 2.3.2 sets the first four in native preparation. The wrapper owns the fifth.
+const HOST_ENV = new Set(["AGENT", "OPENCODE", "AI_AGENT", "OPENCODE_SESSION_ID", "OPENCODE_GUARD_COMMAND"])
+const launchEnvironment = (env: ShellEvent["env"]) => Object.fromEntries(
+  Object.entries(env).filter(([key, value]) => value !== undefined && !HOST_ENV.has(key)),
+)
+
+/** OpenCode scans using the chosen shell's dialect. The launcher can replace
+ * that shell only if OpenCode will see the same commands and directories. */
+async function escapeArgs(command: string, cwd: string, shell: string, wrapper: string): Promise<string[]> {
+  const [{ ShellParse }, { ShellSelect }, { Effect }] = await Promise.all([
+    import("@opencode/core/shell/parse"), import("@opencode/core/shell/select"), import("effect"),
+  ])
+  const [original, wrapped] = await Promise.all([
+    Effect.runPromise(ShellParse.scan(command, shell, cwd)),
+    Effect.runPromise(ShellParse.scan(command, wrapper, cwd)),
+  ])
+  if (!isDeepStrictEqual(original, wrapped)) throw new Error("the sandbox launcher changes OpenCode's shell permission scan")
+  return [shell, ...ShellSelect.args(shell, command)]
+}
+
 /**
  * Swaps the shell for the sandbox wrapper rather than rewriting the command, so
  * session history keeps the command as written. Any failure refuses the command.
- * A command the user allowed outside the sandbox runs as allowed, unwrapped.
+ * The wrapper launches an approved command outside Seatbelt with the selected
+ * shell once the approved launch parameters pass verification.
  */
 export async function sandboxShell(event: ShellEvent, options: GuardOptions): Promise<void> {
   try {
-    const allowed = options.passes.take(event.command)
+    const pass = options.passes.take(event.command, event.cwd, event.timeout, options.workspace)
+    if (pass) event.command = pass.command
     const config = options.sandbox()
-    if (allowed !== undefined) {
-      event.command = allowed
+    const wrapper = resolveWrapper()
+    if (pass?.matched) {
+      const { launch, confirm } = pass
+      const args = await escapeArgs(launch.command, launch.directory.path, event.shell, wrapper)
+      const { path, device, inode } = launch.directory
+      const refusal = refuseCommand("the approved shell launch changed before it started")
+      // The child checks the physical cwd again, after the host or PTY daemon
+      // has changed into it. The path might have been replaced since the hook.
+      const outside = [
+        `[ "$(/bin/pwd -P && printf .)" = ${shellQuote(path + "\n.")} ] || { ${refusal}; }`,
+        `[ "$(/usr/bin/stat -f '%d:%i' .)" = '${device}:${inode}' ] || { ${refusal}; }`,
+        `exec ${args.map(shellQuote).join(" ")}`,
+      ].join("\n")
+      event.cwd = launch.directory.path
+      let invalid = false
+      let env = event.env
+      const approvedEnvironment = launchEnvironment(env)
+      const matches = () => !invalid && event.command === launch.command &&
+        event.cwd === launch.directory.path && sameDirectory(options.workspace, event.cwd, launch.directory) &&
+        isDeepStrictEqual(approvedEnvironment, launchEnvironment(env))
+      // OpenCode reads this same invocation after all hooks and permission
+      // checks. Its foreground preparation clears the process timeout then.
+      Object.defineProperties(event, {
+        shell: {
+          configurable: false,
+          get: () => wrapper,
+          set: (next: string) => { invalid ||= next !== wrapper },
+        },
+        env: {
+          configurable: false,
+          get: () => {
+            env.OPENCODE_GUARD_COMMAND = matches() && (event.timeout === launch.timeout || event.timeout === 0) ? outside : refusal
+            return env
+          },
+          set: (next: ShellEvent["env"]) => { env = next },
+        },
+      })
+      confirm({
+        verify: () => matches() && event.timeout === launch.timeout,
+        invalidate: () => { invalid = true },
+      })
       return
     }
-    const wrapper = resolveWrapper()
     const commandId = randomBytes(16).toString("base64url")
     event.env.OPENCODE_GUARD_COMMAND = await options.wrap(event.command, event.shell, config, commandId)
     event.shell = wrapper

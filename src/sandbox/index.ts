@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto"
-import { resolve } from "node:path"
 import type { Plugin } from "@opencode/plugin"
-import { createPasses, escapeInput, escapeShell, type ShellCall, splitCommands } from "./escape.ts"
+import { createPasses, escapeInput, escapeShell, type ShellCall, shellDirectory, splitCommands } from "./escape.ts"
 import { type GuardOptions, refuseCommand, sandboxShell } from "./guard.ts"
 import { type Denials, systemDenials } from "./denials.ts"
 import { autoAllowsSandboxed, sandboxConfig, sandboxSection, wrapCommand } from "./sandbox.ts"
@@ -34,7 +33,8 @@ export interface SandboxOptions {
  */
 const CORRELATION = "# opencode-guard run "
 const CALL_TTL_MS = 60_000
-const callKey = (sessionID: string, messageID: string | undefined, id: string) => `${sessionID}:${messageID}:${id}`
+const callKey = (sessionID: string, messageID: string | undefined, id: string) => JSON.stringify([sessionID, messageID, id])
+const DEFAULT_SHELL_TIMEOUT_MS = 120_000 // OpenCode 2.3.2 direct shell tool
 
 /**
  * How long the end of a command that failed for lack of permission waits for
@@ -60,11 +60,11 @@ export async function setupSandbox(ctx: Plugin.Context, options: SandboxOptions)
   }
   const denials = options.denials ?? systemDenials()
   const explanations = new Map<string, string>()
-  const verifiedEscape = new Map<string, readonly string[]>()
   const runs = new Map<string, { marker: string; commandId?: string }>()
   const markers = new Map<string, string>()
   const guard: GuardOptions = {
     passes,
+    workspace: options.workspace,
     sandbox: config,
     wrap: wrapCommand,
   }
@@ -97,19 +97,14 @@ export async function setupSandbox(ctx: Plugin.Context, options: SandboxOptions)
       event.message = "opencode-guard: editing a protected path is denied"
       return
     }
-    const key = event.source && callKey(event.sessionID, event.source.messageID, event.source.id)
+    const key = event.source?.type === "tool" ? callKey(event.sessionID, event.source.messageID, event.source.id) : undefined
     const explanation = event.action === "shell" && key !== undefined ? explanations.get(key) : undefined
     if (explanation !== undefined) {
       event.message = explanation
       event.effect = "ask"
-    } else if (event.action === "shell" && event.effect === "ask") {
-      const resources = key !== undefined ? verifiedEscape.get(key) : undefined
-      if (key !== undefined && resources && resources.length === event.resources.length && resources.every((resource, index) => resource === event.resources[index])) {
-        verifiedEscape.delete(key)
-        event.effect = "allow"
-      } else if (autoAllow()) {
-        event.effect = "allow"
-      }
+    } else if (event.action === "shell") {
+      const verified = key !== undefined ? passes.nativeCheck(key, event.resources, event.metadata === undefined) : undefined
+      if (event.effect === "ask" && (verified ?? autoAllow())) event.effect = "allow"
     } else if (event.action === "edit" && event.effect === "ask") {
       try {
         const section = sandboxSection(options.section())
@@ -131,14 +126,17 @@ export async function setupSandbox(ctx: Plugin.Context, options: SandboxOptions)
       return
     }
     const input = await escapeShell(raw, {
-      passes,
       // Asked as OpenCode's shell asks, with its own parts, so the prompt is
       // the one any command gets. The call's input goes in `metadata.input`,
       // as an MCP call's does, for whatever reviews the request.
       authorize: async (command, workdir, explanation) => {
+        const directory = shellDirectory(options.workspace, workdir ?? ".")
+        const timeout = typeof raw.timeout === "number" ? raw.timeout : 0
+        const background = raw.background === true
+        const launch = { command, directory, timeout: background ? timeout : timeout || DEFAULT_SHELL_TIMEOUT_MS }
         const resources = await splitCommands(command, {
-          shell: process.env.SHELL ?? "/bin/sh",
-          cwd: resolve(options.workspace, workdir ?? "."),
+          shell: process.env.SHELL ?? "/bin/zsh",
+          cwd: directory.path,
         })
         explanations.set(key, explanation)
         try {
@@ -147,14 +145,14 @@ export async function setupSandbox(ctx: Plugin.Context, options: SandboxOptions)
             agent: event.agent,
             action: "shell",
             resources,
-            metadata: { input: { command, ...(workdir !== undefined && { workdir }), unsandboxed: true, explanation } },
+            metadata: { input: { command, workdir: directory.path, ...(background && { background }), ...(raw.timeout !== undefined && { timeout }), unsandboxed: true, explanation } },
             // No `save`: without it the prompt offers no "always allow", so every command asks.
             source: { type: "tool", messageID: event.messageID, id: event.id },
           })
-          verifiedEscape.set(key, resources)
-          setTimeout(() => {
-            if (verifiedEscape.get(key) === resources) verifiedEscape.delete(key)
-          }, CALL_TTL_MS).unref()
+          // The shell event exposes the effective timeout, but not whether a
+          // later execute.before hook switched the tool to background mode.
+          return passes.grant(key, launch, resources, () =>
+            event.tool === "shell" && ((event.input as ShellCall | null)?.background === true) === background)
         } finally {
           explanations.delete(key)
         }
@@ -179,7 +177,7 @@ export async function setupSandbox(ctx: Plugin.Context, options: SandboxOptions)
   await ctx.tool.hook("execute.after", async (event) => {
     if (event.tool !== "shell") return
     const key = callKey(event.sessionID, event.messageID, event.id)
-    verifiedEscape.delete(key)
+    passes.revoke(key)
     const run = runs.get(key)
     if (!run) return
     runs.delete(key)

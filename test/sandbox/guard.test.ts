@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test"
-import { chmodSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 import type { SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime"
-import { createPasses } from "../../src/sandbox/escape.ts"
+import { createPasses, shellDirectory } from "../../src/sandbox/escape.ts"
 import { type GuardOptions, refuseCommand, resolveWrapper, sandboxShell, shellQuote, WRAPPER } from "../../src/sandbox/guard.ts"
 import { tempDir } from "../tmp.ts"
 
@@ -22,10 +22,11 @@ function setup() {
   const passes = createPasses()
   const options: GuardOptions = {
     passes,
+    workspace,
     sandbox: () => config([cache, workspace]),
     wrap: async (command, shell) => `wrapped(${shell}: ${command})`,
   }
-  const event = (command: string) => ({ command, cwd: workspace, shell: "/bin/zsh", env: {} as Record<string, string | undefined> })
+  const event = (command: string) => ({ command, cwd: workspace, timeout: 0, shell: "/bin/zsh", env: {} as Record<string, string | undefined> })
   return { base, workspace, cache, passes, options, event }
 }
 
@@ -43,15 +44,36 @@ describe("sandboxShell", () => {
   })
 
   test("runs a command the user allowed as written, with the user's shell, once", async () => {
-    const { options, passes, event } = setup()
-    const command = passes.grant("ps -ax")
+    const { options, passes, event, workspace } = setup()
+    const body = 'printf "%s\\n" "$ZSH_VERSION"'
+    const command = passes.grant("guard", { command: body, directory: shellDirectory(workspace, "."), timeout: 0 }, [body])
     const allowed = event(command)
     await sandboxShell(allowed, options)
-    expect(allowed).toEqual(event("ps -ax"))
+    expect(allowed.command).toBe(body)
+    const spawned = Bun.spawnSync([allowed.shell, "-c", allowed.command], { cwd: allowed.cwd, env: allowed.env })
+    expect(spawned.exitCode).toBe(0)
+    expect(spawned.stdout.toString()).toMatch(/^\d+\.\d+/)
     const again = event(command)
     await sandboxShell(again, options)
     expect(again.shell).toBe(WRAPPER)
     expect(again.env.OPENCODE_GUARD_COMMAND).toBe(`wrapped(/bin/zsh: ${command})`)
+    passes.revoke("guard")
+  })
+
+  test("checks the physical cwd again after the launcher has started", async () => {
+    const { base, options, passes, event, workspace } = setup()
+    const body = "echo approved"
+    const command = passes.grant("race", { command: body, directory: shellDirectory(workspace, "."), timeout: 0 }, [body])
+    const allowed = event(command)
+    await sandboxShell(allowed, options)
+    const env = { ...allowed.env }
+    renameSync(workspace, join(base, "old-workspace"))
+    mkdirSync(workspace)
+    const spawned = Bun.spawnSync([allowed.shell, "-c", allowed.command], { cwd: allowed.cwd, env })
+    expect(spawned.exitCode).toBe(126)
+    expect(spawned.stdout.toString()).toBe("")
+    expect(spawned.stderr.toString()).toContain("the approved shell launch changed")
+    passes.revoke("race")
   })
 
   test("refuses the command when the sandbox cannot be configured or wrapped", async () => {

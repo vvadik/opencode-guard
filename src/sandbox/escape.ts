@@ -1,4 +1,7 @@
 import { randomUUID } from "node:crypto"
+import { realpathSync, statSync } from "node:fs"
+import { homedir } from "node:os"
+import { join, resolve } from "node:path"
 
 // In the fields' own descriptions: OpenCode sets the shell tool's description anew for each request.
 const UNSANDBOXED = [
@@ -33,34 +36,106 @@ export function escapeInput(input: unknown): unknown {
 }
 
 const MARK = "# opencode-guard unsandboxed "
-const TOKENS = Symbol.for("opencode-guard.passes")
+const PASSES = Symbol.for("opencode-guard.bound-passes")
+const PASS_TTL_MS = 60_000
+
+interface Directory {
+  readonly path: string
+  readonly device: bigint
+  readonly inode: bigint
+}
+
+/** Resolve workdir as OpenCode does, then identify the actual local directory. */
+export function shellDirectory(workspace: string, workdir: string): Directory {
+  const expanded = workdir === "~" ? homedir() : workdir.startsWith("~/") ? join(homedir(), workdir.slice(2)) : workdir
+  const path = realpathSync.native(resolve(workspace, expanded))
+  const stat = statSync(path, { bigint: true })
+  if (!stat.isDirectory()) throw new Error(`Working directory is not a directory: ${path}`)
+  return { path, device: stat.dev, inode: stat.ino }
+}
+
+export function sameDirectory(workspace: string, workdir: string, expected: Directory): boolean {
+  try {
+    const actual = shellDirectory(workspace, workdir)
+    return actual.path === expected.path && actual.device === expected.device && actual.inode === expected.inode
+  } catch {
+    return false
+  }
+}
+
+interface Launch {
+  readonly command: string
+  readonly directory: Directory
+  readonly timeout: number
+}
+
+interface Pass {
+  readonly key: string
+  readonly launch: Launch
+  readonly resources: readonly string[]
+  readonly token: string
+  readonly deadline: number
+  readonly inputMatches: () => boolean
+  timer: ReturnType<typeof setTimeout>
+  native?: { readonly verify: () => boolean; readonly invalidate: () => void }
+}
 
 /**
- * Commands the user allowed outside the sandbox. OpenCode's shell hook sees only
- * the command, not the call it came from, so each allowed command carries a
- * one-time random token on a comment line of its own. The token alone is the
- * pass: it is good once and only that call's input ever carries it, while hooks
- * that come later in the same call may rewrite the command below the line (RTK
- * turns `ls` into `rtk ls`). A hook that misses the line leaves a comment in a
- * command that runs sandboxed. The tokens are the process's, not this
- * instance's: OpenCode reloads the plugin while calls are in flight, and a pass
- * the old instance granted is taken by the new one's shell hook.
+ * The marker only locates an approval. The complete launch must still match.
+ * Both indexes live across plugin reloads. Only the launch gets to arm the
+ * native permission shortcut, and the native permission check consumes it.
  */
-export function createPasses() {
-  const shared = globalThis as { [TOKENS]?: Set<string> }
-  const tokens = (shared[TOKENS] ??= new Set<string>())
+export function createPasses(ttl = PASS_TTL_MS) {
+  const shared = globalThis as { [PASSES]?: { tokens: Map<string, Pass>; calls: Map<string, Pass> } }
+  const { tokens, calls } = (shared[PASSES] ??= { tokens: new Map(), calls: new Map() })
+  const revoke = (pass: Pass) => {
+    clearTimeout(pass.timer)
+    tokens.delete(pass.token)
+    if (calls.get(pass.key) === pass) calls.delete(pass.key)
+  }
   return {
-    /** The command to give the shell, allowed to run unconfined once. */
-    grant(command: string): string {
+    grant(key: string, launch: Launch, resources: readonly string[], inputMatches = () => true): string {
+      const previous = calls.get(key)
+      if (previous) revoke(previous)
       const token = randomUUID()
-      tokens.add(token)
-      return `${MARK}${token}\n${command}`
+      const pass: Pass = {
+        key, launch, resources, token, inputMatches, deadline: Date.now() + ttl,
+        timer: setTimeout(() => revoke(pass), ttl).unref(),
+      }
+      calls.set(key, pass)
+      tokens.set(token, pass)
+      return `${MARK}${token}\n${launch.command}`
     },
-    /** The command below the line, when the line carries an unused pass; the pass is used up. */
-    take(command: string): string | undefined {
+    take(command: string, cwd: string, timeout: number, workspace: string) {
       const end = command.indexOf("\n")
       if (!command.startsWith(MARK) || end === -1) return
-      return tokens.delete(command.slice(MARK.length, end)) ? command.slice(end + 1) : undefined
+      const token = command.slice(MARK.length, end)
+      const pass = tokens.get(token)
+      if (!pass) return
+      tokens.delete(token)
+      const body = command.slice(end + 1)
+      const { launch } = pass
+      if (Date.now() >= pass.deadline || body !== launch.command || timeout !== launch.timeout ||
+        !pass.inputMatches() || !sameDirectory(workspace, cwd, launch.directory)) {
+        return { command: body, matched: false as const }
+      }
+      return { command: body, matched: true as const, launch, confirm: (native: Pass["native"]) => { pass.native = native } }
+    },
+    /** Undefined means this call never obtained an escape approval. */
+    nativeCheck(key: string, resources: readonly string[], eligible: boolean): boolean | undefined {
+      const pass = calls.get(key)
+      if (!pass) return
+      if (!eligible) return false
+      const native = pass.native
+      delete pass.native
+      const verified = Date.now() < pass.deadline && native?.verify() === true &&
+        resources.length === pass.resources.length && resources.every((resource, index) => resource === pass.resources[index])
+      if (!verified) native?.invalidate()
+      return verified
+    },
+    revoke(key: string) {
+      const pass = calls.get(key)
+      if (pass) revoke(pass)
     },
   }
 }
@@ -77,13 +152,12 @@ export interface ShellCall {
 }
 
 export interface EscapeOptions {
-  readonly passes: Passes
   /**
-   * OpenCode's permission check for this call, which the user's rules make a prompt. Resolves when
-   * allowed; a denial rejects with a `Tool.Error` whose message goes back to the agent; the user
-   * declining the prompt rejects with anything else.
+   * Returns the marked command when OpenCode's permission check allows the
+   * call. A `Tool.Error` provides a denial message for the agent. The native
+   * error from a plain rejection ends the agent's step.
    */
-  readonly authorize: (command: string, workdir: string | undefined, explanation: string) => Promise<void>
+  readonly authorize: (command: string, workdir: string | undefined, explanation: string) => Promise<string>
 }
 
 /** True for the error a denied permission check rejects with: its message is for the agent. */
@@ -108,15 +182,15 @@ export async function escapeShell(input: ShellCall, options: EscapeOptions): Pro
   const said = typeof explanation === "string" ? explanation.trim() : ""
   if (!command.trim()) throw new Error("No command to run.")
   if (!said) throw new Error("Explain what the command is for, why it has to run outside the sandbox, and what it changes there; the user decides from that.")
+  if (rest.workdir !== undefined && workdir === undefined) throw new Error("Working directory must be a string.")
   try {
-    await options.authorize(command, workdir, said)
+    return { ...rest, command: await options.authorize(command, workdir, said) }
   } catch (error) {
     // A denial, or the user declining with a word, goes back to the agent. Declined
     // without one, OpenCode's own error goes on as it is: it ends the agent's step.
     if (isToolError(error)) throw new Error(error.message)
     throw error
   }
-  return { ...rest, command: options.passes.grant(command) }
 }
 
 /** Options for OpenCode's shell scanner. */

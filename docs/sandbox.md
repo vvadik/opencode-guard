@@ -36,9 +36,9 @@ flowchart TD
   CARD -->|允许一次| TOK[escape.ts<br/>命令上方加一行<br/>一次性令牌]
   ESC -->|没带：删掉两个参数| O2
   TOK --> O2([OpenCode 解码入参，<br/>准备起进程])
-  O2 -->|③ create.before 钩子| GRD[guard.ts<br/>带着没用过的令牌吗]
-  GRD -->|带着：去掉令牌行| FREE([OpenCode 起真 shell，<br/>命令在沙箱外跑])
-  GRD -->|没带| SBX[sandbox.ts + paths.ts<br/>sandbox 段 + 会话目录<br/>+ 受保护的路径]
+  O2 -->|③ create.before 钩子| GRD[guard.ts<br/>批准与启动参数一致吗]
+  GRD -->|一致：去掉令牌行| FREE([启动器复核实际目录，<br/>再在沙箱外启动 shell])
+  GRD -->|无批准或参数不符| SBX[sandbox.ts + paths.ts<br/>sandbox 段 + 会话目录<br/>+ 受保护的路径]
   CFG[(opencode-guard.json<br/>sandbox 段，每条命令重读)] --> SBX
   SBX --> LIB[(sandbox-runtime<br/>生成 Seatbelt 配置，<br/>包好命令)]
   LIB -->|④ 包好的命令放进环境变量，<br/>shell 换成包装脚本| WRAP([OpenCode 起<br/>bin/sandboxed-shell])
@@ -66,9 +66,9 @@ flowchart TD
 | 在 `execute.before` 里自己发许可请求，不靠 shell 自己的判定 | shell 拆不出子命令时根本不判定，那样的命令会不问就出沙箱 |
 | 请求以动作 `shell` 发，资源照 OpenCode 自己的 shell 工具拆（作者定）：调 `@opencode/core` 的 `ShellParse.scan`，版本钉成本机 OpenCode 的；按 OpenCode 的渠道选 tree-sitter 或纯 TS 扫描器；拆不出或解析失败时整条命令算一条 | 卡片与审查看到的子命令跟 OpenCode 自己问时一样；插件调不到 OpenCode 进程里的那份，只能装同版本的包；OpenCode 拆出零条时不问，出沙箱却一律要问 |
 | 一律问，不带 `save`（作者定） | 规则与“完全访问”都跳不过；卡片上没有“始终允许” |
-| OpenCode 自己对 shell 调用的判定，判为“问”时由模块改成放行（`autoAllowBashIfSandboxed`，没写算开；`deny` 不动） | 命令要么在沙箱里跑，要么带着出沙箱请求已经批过的令牌，再问一次没有意义。不靠 `opencode.json` 的 `*: allow`：客户端会往会话上写规则（MonoCode 每档都写 `*: ask`），OpenCode 取最后匹配的规则、会话规则排在配置之后，配置里的放行就被盖掉，每条命令都要等审查。放行在 `evaluate` 钩子里做，自动审查排在后面，看不到这些请求 |
-| 令牌就是通行证：随机、只能用一次，不认命令原文，也不认目录 | `create.before` 拿不到是哪次调用，只能靠命令自己带记号；后面的插件会改写命令（rtk 把 `ls` 改成 `rtk ls`）；令牌只出现在这次调用的入参里，代理与会话记录都看不到，再比别的挡不住什么 |
-| 发过的令牌记在进程级（`globalThis`），不记在插件实例里 | OpenCode 热重载插件时调用可能正在途中：旧实例在 `execute.before` 发的令牌，由新实例的 `create.before` 来收，记在实例里就对不上，命令带着令牌行落回沙箱 |
+| OpenCode 自己对 shell 调用的判定，判为“问”时由模块改成放行（`autoAllowBashIfSandboxed`，没写算开；`deny` 不动） | 普通沙箱命令可用此快捷许可。出沙箱时，只有调用标识、已核验的启动参数和资源都一致才复用批准。改写后回到沙箱的调用遵循原生许可。不靠 `opencode.json` 的 `*: allow`：客户端会往会话上写规则（MonoCode 每档都写 `*: ask`），OpenCode 取最后匹配的规则、会话规则排在配置之后，配置里的放行就被盖掉，每条命令都要等审查。放行在 `evaluate` 钩子里做，自动审查排在后面，看不到这些请求 |
+| 随机令牌一次有效，并与完整命令、实际目录和超时值绑定 | 钩子消耗令牌并核对启动参数。启动器在子进程里再次检查实际目录，钩子之后的启动参数变更会导致拒绝执行 |
+| 批准放在进程级（`globalThis`），调用结束清理，未使用的批准一分钟后过期 | OpenCode 热重载插件时，新实例仍能核验旧实例发出的批准 |
 | 直接拒绝时原样抛出 OpenCode 的错误 | OpenCode 靠这个错误对象结束代理的这一步，跟它自己的卡片一样 |
 | 被拦后在输出后附上 `<sandbox_violations>`，只附系统日志里真记下的拒绝，再加一句怎样出沙箱（照 Claude） | 代理只看报错猜不出是不是沙箱挡的；按报错文字猜会误判。参数说明另写清哪些算沙箱挡的、该直接带 `unsandboxed` 重跑，跟任务无关的东西被挡就告诉用户、别重跑 |
 | 插件自己起 `log stream` 读拒绝，不用 sandbox-runtime 自带的记录 | 库每块输出只取第一条拒绝；机器忙时几条挤在一块，每个 shell 起来都会撞上的 `sysctl-read` 挤掉真正有用的那条（0.0.81 仍如此）。自己逐行读就不漏，也不靠库第一次 `initialize`，热重载即生效 |
