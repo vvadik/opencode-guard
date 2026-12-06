@@ -60,7 +60,7 @@ const launchEnvironment = (env: ShellEvent["env"]) => Object.fromEntries(
 
 /** OpenCode scans using the chosen shell's dialect. The launcher can replace
  * that shell only if OpenCode will see the same commands and directories. */
-async function escapeArgs(command: string, cwd: string, shell: string, wrapper: string): Promise<string[]> {
+async function escapeInvocation(command: string, cwd: string, shell: string, wrapper: string) {
   const [{ ShellParse }, { ShellSelect }, { Effect }] = await Promise.all([
     import("@opencode/core/shell/parse"), import("@opencode/core/shell/select"), import("effect"),
   ])
@@ -69,7 +69,7 @@ async function escapeArgs(command: string, cwd: string, shell: string, wrapper: 
     Effect.runPromise(ShellParse.scan(command, wrapper, cwd)),
   ])
   if (!isDeepStrictEqual(original, wrapped)) throw new Error("the sandbox launcher changes OpenCode's shell permission scan")
-  return [shell, ...ShellSelect.args(shell, command)]
+  return { args: [shell, ...ShellSelect.args(shell, command)], asksNative: wrapped.commands.length > 0 }
 }
 
 /**
@@ -85,8 +85,8 @@ export async function sandboxShell(event: ShellEvent, options: GuardOptions): Pr
     const config = options.sandbox()
     const wrapper = resolveWrapper()
     if (pass?.matched) {
-      const { launch, confirm } = pass
-      const args = await escapeArgs(launch.command, launch.directory.path, event.shell, wrapper)
+      const { launch } = pass
+      const { args, asksNative } = await escapeInvocation(launch.command, launch.directory.path, event.shell, wrapper)
       const { path, device, inode } = launch.directory
       const refusal = refuseCommand("the approved shell launch changed before it started")
       // The child checks the physical cwd again, after the host or PTY daemon
@@ -98,13 +98,25 @@ export async function sandboxShell(event: ShellEvent, options: GuardOptions): Pr
       ].join("\n")
       event.cwd = launch.directory.path
       let invalid = false
-      let env = event.env
+      let preparing = false
+      let timeoutRead = false
+      let foregroundNormalized = false
+      // The native tool writes the session id immediately before prepare reads
+      // the timeout. For commands with no native permission check, that read
+      // still distinguishes prepare from a write by an earlier shell hook.
+      const observePreparation = (env: ShellEvent["env"]) => new Proxy(env, {
+        set(target, key, value) {
+          if (key === "OPENCODE_SESSION_ID") preparing = true
+          return Reflect.set(target, key, value)
+        },
+      })
+      let env = observePreparation(event.env)
       const approvedEnvironment = launchEnvironment(env)
       const matches = () => !invalid && event.command === launch.command &&
         event.cwd === launch.directory.path && sameDirectory(options.workspace, event.cwd, launch.directory) &&
         isDeepStrictEqual(approvedEnvironment, launchEnvironment(env))
-      // OpenCode reads this same invocation after all hooks and permission
-      // checks. Its foreground preparation clears the process timeout then.
+      // The native tool uses the approved timeout in prepare, then clears the
+      // process timeout only for foreground calls.
       Object.defineProperties(event, {
         shell: {
           configurable: false,
@@ -114,16 +126,25 @@ export async function sandboxShell(event: ShellEvent, options: GuardOptions): Pr
         env: {
           configurable: false,
           get: () => {
-            env.OPENCODE_GUARD_COMMAND = matches() && (event.timeout === launch.timeout || event.timeout === 0) ? outside : refusal
+            const prepared = timeoutRead && (launch.background || foregroundNormalized)
+            env.OPENCODE_GUARD_COMMAND = prepared && pass.ready() && matches() ? outside : refusal
             return env
           },
-          set: (next: ShellEvent["env"]) => { env = next },
+          set: (next: ShellEvent["env"]) => { env = observePreparation(next) },
+        },
+        timeout: {
+          configurable: false,
+          get: () => {
+            timeoutRead ||= preparing
+            return foregroundNormalized ? 0 : launch.timeout
+          },
+          set: (next: number) => {
+            if (next === 0 && !launch.background && timeoutRead && pass.ready() && !foregroundNormalized) foregroundNormalized = true
+            else if (next !== launch.timeout || foregroundNormalized) invalid = true
+          },
         },
       })
-      confirm({
-        verify: () => matches() && event.timeout === launch.timeout,
-        invalidate: () => { invalid = true },
-      })
+      pass.confirm(asksNative ? () => timeoutRead && !foregroundNormalized && matches() : undefined)
       return
     }
     const commandId = randomBytes(16).toString("base64url")

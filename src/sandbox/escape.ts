@@ -36,7 +36,7 @@ export function escapeInput(input: unknown): unknown {
 }
 
 const MARK = "# opencode-guard unsandboxed "
-const PASSES = Symbol.for("opencode-guard.bound-passes")
+const PASSES = Symbol.for("opencode-guard.escape-approvals")
 const PASS_TTL_MS = 60_000
 
 interface Directory {
@@ -67,6 +67,7 @@ interface Launch {
   readonly command: string
   readonly directory: Directory
   readonly timeout: number
+  readonly background: boolean
 }
 
 interface Pass {
@@ -74,32 +75,54 @@ interface Pass {
   readonly launch: Launch
   readonly resources: readonly string[]
   readonly token: string
-  readonly deadline: number
+  readonly expired: () => boolean
   readonly inputMatches: () => boolean
   timer: ReturnType<typeof setTimeout>
-  native?: { readonly verify: () => boolean; readonly invalidate: () => void }
+  revoked: boolean
+  ready: boolean
+  checkNative?: () => boolean
 }
+
+type Call = Pass | WeakRef<Pass>
 
 /**
  * The marker only locates an approval. The complete launch must still match.
  * Both indexes live across plugin reloads. Only the launch gets to arm the
  * native permission shortcut, and the native permission check consumes it.
  */
-export function createPasses(ttl = PASS_TTL_MS) {
-  const shared = globalThis as { [PASSES]?: { tokens: Map<string, Pass>; calls: Map<string, Pass> } }
-  const { tokens, calls } = (shared[PASSES] ??= { tokens: new Map(), calls: new Map() })
+export function createPasses(ttl = PASS_TTL_MS, now = Date.now) {
+  type Index = { tokens: Map<string, Pass>; calls: Map<string, Call> }
+  const shared = globalThis as { [PASSES]?: Index & { cleanup: FinalizationRegistry<{ key: string; ref: WeakRef<Pass> }> } }
+  const { tokens, calls, cleanup } = (shared[PASSES] ??= (() => {
+    const calls = new Map<string, Call>()
+    const cleanup = new FinalizationRegistry<{ key: string; ref: WeakRef<Pass> }>(({ key, ref }) => {
+      if (calls.get(key) === ref) calls.delete(key)
+    })
+    return { tokens: new Map(), calls, cleanup }
+  })())
+  const lookup = (key: string) => {
+    const call = calls.get(key)
+    return call instanceof WeakRef ? call.deref() : call
+  }
+  const live = (pass: Pass) => !pass.revoked && !pass.expired()
   const revoke = (pass: Pass) => {
+    pass.revoked = true
+    delete pass.checkNative
     clearTimeout(pass.timer)
     tokens.delete(pass.token)
+    // Keep the weak call entry while the launcher is in flight. A late native
+    // check must still see a revoked escape, even after its deadline passed.
     if (calls.get(pass.key) === pass) calls.delete(pass.key)
   }
   return {
     grant(key: string, launch: Launch, resources: readonly string[], inputMatches = () => true): string {
-      const previous = calls.get(key)
+      const previous = lookup(key)
       if (previous) revoke(previous)
       const token = randomUUID()
+      const deadline = now() + ttl
       const pass: Pass = {
-        key, launch, resources, token, inputMatches, deadline: Date.now() + ttl,
+        key, launch, resources, token, inputMatches, expired: () => now() >= deadline,
+        revoked: false, ready: false,
         timer: setTimeout(() => revoke(pass), ttl).unref(),
       }
       calls.set(key, pass)
@@ -115,26 +138,38 @@ export function createPasses(ttl = PASS_TTL_MS) {
       tokens.delete(token)
       const body = command.slice(end + 1)
       const { launch } = pass
-      if (Date.now() >= pass.deadline || body !== launch.command || timeout !== launch.timeout ||
+      if (!live(pass) || body !== launch.command || timeout !== launch.timeout ||
         !pass.inputMatches() || !sameDirectory(workspace, cwd, launch.directory)) {
         return { command: body, matched: false as const }
       }
-      return { command: body, matched: true as const, launch, confirm: (native: Pass["native"]) => { pass.native = native } }
+      const ref = new WeakRef(pass)
+      calls.set(pass.key, ref)
+      cleanup.register(pass, { key: pass.key, ref })
+      return {
+        command: body, matched: true as const, launch,
+        confirm(checkNative?: () => boolean) {
+          if (!live(pass)) return
+          if (checkNative) pass.checkNative = checkNative
+          else pass.ready = true
+        },
+        ready: () => live(pass) && pass.ready,
+      }
     },
-    /** Undefined means this call never obtained an escape approval. */
+    /** Undefined means no escape approval is known for this call. */
     nativeCheck(key: string, resources: readonly string[], eligible: boolean): boolean | undefined {
-      const pass = calls.get(key)
+      const pass = lookup(key)
       if (!pass) return
-      if (!eligible) return false
-      const native = pass.native
-      delete pass.native
-      const verified = Date.now() < pass.deadline && native?.verify() === true &&
+      if (!eligible || !live(pass) || !pass.checkNative) return false
+      const checkNative = pass.checkNative
+      delete pass.checkNative
+      const verified = checkNative() &&
         resources.length === pass.resources.length && resources.every((resource, index) => resource === pass.resources[index])
-      if (!verified) native?.invalidate()
+      if (verified) pass.ready = true
+      else revoke(pass)
       return verified
     },
     revoke(key: string) {
-      const pass = calls.get(key)
+      const pass = lookup(key)
       if (pass) revoke(pass)
     },
   }

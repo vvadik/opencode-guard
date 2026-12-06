@@ -50,7 +50,7 @@ describe("the two modules wired together", () => {
       await expect(h.shell("echo hi")).rejects.toThrow("Auto review: Different command.")
       expect(h.reviews).toHaveLength(2)
       expect(h.reviews[1]!.prompt).toContain('"resources":["echo changed"]')
-      expect(h.ran).toEqual([])
+      expect(h.spawned).toEqual([])
     } finally { stop() }
   })
 
@@ -59,7 +59,7 @@ describe("the two modules wired together", () => {
     const stop = await plugin.setup(h.ctx as never)
     try {
       await expect(h.shell("echo denied")).rejects.toThrow("Auto review: The user prohibited this command.")
-      expect(h.ran).toEqual([])
+      expect(h.spawned).toEqual([])
       expect(h.received).toEqual([])
       expect(h.prompts).toEqual([])
       expect(h.reviews).toHaveLength(1)
@@ -135,7 +135,7 @@ describe("the two modules wired together", () => {
     expect((await h.shell("echo hi")).content).toBe("hi")
     expect(h.prompts).toHaveLength(1)
     expect(h.prompts[0]).toMatchObject({ request: { action: "shell", resources: ["echo hi"] }, message: `Say hi; read-only.\nAuto review: writes the desktop`, alwaysAllow: true })
-    expect(h.ran).toEqual(["echo hi"])
+    expect(h.spawned).toEqual(["echo hi"])
   })
 
   test("the user declining it leaves the command unrun: without a word, with OpenCode's own error; with one, saying it", async () => {
@@ -146,7 +146,7 @@ describe("the two modules wired together", () => {
       const h = harness({ reply: async () => "<decision>ask</decision><reason>Needs permission.</reason>", answer })
       await plugin.setup(h.ctx as never)
       await expect(h.shell("echo hi")).rejects.toMatchObject(said)
-      expect(h.ran).toEqual([])
+      expect(h.spawned).toEqual([])
     }
   })
 

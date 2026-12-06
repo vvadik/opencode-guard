@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import type { Plugin } from "@opencode/plugin"
-import { createPasses, escapeInput, escapeShell, type ShellCall, shellDirectory, splitCommands } from "./escape.ts"
+import { createPasses, escapeInput, escapeShell, type Passes, type ShellCall, shellDirectory, splitCommands } from "./escape.ts"
 import { type GuardOptions, refuseCommand, sandboxShell } from "./guard.ts"
 import { type Denials, systemDenials } from "./denials.ts"
 import { autoAllowsSandboxed, sandboxConfig, sandboxSection, wrapCommand } from "./sandbox.ts"
@@ -24,6 +24,7 @@ export interface SandboxOptions {
   readonly section: () => unknown
   /** What Seatbelt denied each sandboxed command; read from the system log by default. */
   readonly denials?: Denials
+  readonly passes?: Passes
 }
 
 /**
@@ -33,7 +34,6 @@ export interface SandboxOptions {
  */
 const CORRELATION = "# opencode-guard run "
 const CALL_TTL_MS = 60_000
-const callKey = (sessionID: string, messageID: string | undefined, id: string) => JSON.stringify([sessionID, messageID, id])
 const DEFAULT_SHELL_TIMEOUT_MS = 120_000 // OpenCode 2.3.2 direct shell tool
 
 /**
@@ -46,7 +46,8 @@ const LOG_WAIT_MS = 2_000
 const REFUSED = /operation not permitted|permission denied/i
 
 export async function setupSandbox(ctx: Plugin.Context, options: SandboxOptions) {
-  const passes = createPasses()
+  const callKey = (sessionID: string, messageID: string | undefined, id: string) => JSON.stringify([options.workspace, sessionID, messageID, id])
+  const passes = options.passes ?? createPasses()
   const config = () => sandboxConfig(sandboxSection(options.section()), options.workspace)
   /** False when the section cannot be read: such a command is refused anyway. */
   const autoAllow = () => {
@@ -133,7 +134,7 @@ export async function setupSandbox(ctx: Plugin.Context, options: SandboxOptions)
         const directory = shellDirectory(options.workspace, workdir ?? ".")
         const timeout = typeof raw.timeout === "number" ? raw.timeout : 0
         const background = raw.background === true
-        const launch = { command, directory, timeout: background ? timeout : timeout || DEFAULT_SHELL_TIMEOUT_MS }
+        const launch = { command, directory, background, timeout: background ? timeout : timeout || DEFAULT_SHELL_TIMEOUT_MS }
         const resources = await splitCommands(command, {
           shell: process.env.SHELL ?? "/bin/zsh",
           cwd: directory.path,

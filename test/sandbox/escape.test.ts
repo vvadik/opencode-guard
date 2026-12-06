@@ -7,7 +7,7 @@ describe("passes", () => {
   const cwd = tempDir("pass")
   const directory = shellDirectory(cwd, ".")
   const grant = (passes: ReturnType<typeof createPasses>, key: string, command: string) =>
-    passes.grant(key, { command, directory, timeout: 0 }, [command])
+    passes.grant(key, { command, directory, timeout: 0, background: true }, [command])
   const take = (passes: ReturnType<typeof createPasses>, command: string) => passes.take(command, cwd, 0, cwd)
 
   test("a granted command runs unconfined once, as written", () => {
@@ -34,7 +34,7 @@ describe("passes", () => {
     const reloaded: typeof import("../../src/sandbox/escape.ts") = await import(`../../src/sandbox/escape.ts?reload=${Date.now()}`)
     const command = grant(createPasses(), "reload", "ls")
     const pass = take(reloaded.createPasses(), command)
-    if (pass?.matched) pass.confirm({ verify: () => true, invalidate: () => {} })
+    if (pass?.matched) pass.confirm(() => true)
     expect(createPasses().nativeCheck("reload", ["ls"], true)).toBe(true)
     expect(reloaded.createPasses().nativeCheck("reload", ["ls"], true)).toBe(false)
     expect(take(createPasses(), command)).toBeUndefined()
@@ -59,6 +59,29 @@ describe("passes", () => {
     await Bun.sleep(25)
     expect(take(passes, second)).toBeUndefined()
     expect(passes.nativeCheck("expired", ["echo hi"], true)).toBeUndefined()
+  })
+
+  test("an elapsed timer retains a denied native lookup for an in-flight launcher", async () => {
+    const passes = createPasses(10, () => 0)
+    const pass = take(passes, grant(passes, "expired-in-flight", "echo hi"))
+    if (!pass?.matched) throw new Error("Expected the launcher to take the pass")
+    pass.confirm(() => true)
+    await Bun.sleep(25)
+    expect(passes.nativeCheck("expired-in-flight", ["echo hi"], true)).toBe(false)
+    expect(pass.ready()).toBe(false)
+  })
+
+  test("revocation between take and confirm cannot rearm the permit", () => {
+    for (const native of [false, true]) {
+      const passes = createPasses()
+      const key = `revoke-pending-${native}`
+      const pass = take(passes, grant(passes, key, "echo hi"))
+      if (!pass?.matched) throw new Error("Expected the launcher to take the pass")
+      passes.revoke(key)
+      pass.confirm(native ? () => true : undefined)
+      expect(passes.nativeCheck(key, ["echo hi"], true)).toBe(false)
+      expect(pass.ready()).toBe(false)
+    }
   })
 })
 

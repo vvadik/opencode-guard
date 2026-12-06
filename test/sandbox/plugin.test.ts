@@ -1,19 +1,21 @@
 import { describe, expect, test } from "bun:test"
-import { linkSync, mkdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
+import { existsSync, linkSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { Schema } from "effect"
 import { setupSandbox } from "../../src/sandbox/index.ts"
+import { createPasses, type Passes } from "../../src/sandbox/escape.ts"
+import { shellQuote } from "../../src/sandbox/guard.ts"
 import { writableEdits } from "../../src/sandbox/paths.ts"
 import { resolvePackageRoot } from "../../src/package-root.ts"
 import { harness } from "../harness.ts"
 import { tempDir } from "../tmp.ts"
 
 /** The sandbox module alone, its section empty: Claude's defaults and the session's directory. */
-async function setup(options: Parameters<typeof harness>[0] & { denied?: (commandId: string) => readonly string[]; watch?: (commandId: string) => void; section?: () => unknown } = {}) {
+async function setup(options: Parameters<typeof harness>[0] & { denied?: (commandId: string) => readonly string[]; watch?: (commandId: string) => void; section?: () => unknown; passes?: Passes } = {}) {
   const h = harness(options)
   const { denied = () => [], section = () => ({}) } = options
   const denials = { watch: options.watch ?? (() => {}), seen: denied, release: () => {} }
-  const sandbox = await setupSandbox(h.ctx as never, { workspace: h.workspace, section, denials })
+  const sandbox = await setupSandbox(h.ctx as never, { workspace: h.workspace, section, denials, passes: options.passes })
   return { ...h, sandbox }
 }
 
@@ -52,7 +54,7 @@ describe("sandbox module", () => {
     ])
     expect(h.received[0]).toEqual({ command: expect.stringMatching(/^# opencode-guard unsandboxed .+\necho hi && echo there$/) })
     expect(result.content).toBe("hi\nthere")
-    expect(h.ran).toEqual(["echo hi && echo there"])
+    expect(h.spawned).toEqual(["echo hi && echo there"])
     // The shell's own check for the same call is OpenCode's to decide.
     expect(h.decided.at(-1)).toMatchObject({ request: { action: "shell", save: ["echo *", "echo *"] }, effect: "allow" })
     expect(h.decided.at(-1)).not.toHaveProperty("message")
@@ -92,11 +94,11 @@ describe("sandbox module", () => {
     changed.handlers["tool.execute.before"]!.push((event) => { event.input.command = event.input.command.replace("echo hi", "echo changed") })
     expect((await changed.shell("echo hi")).content).toBe("(sandboxed)")
     expect(changed.prompts.map(({ request }) => request.resources)).toEqual([["echo hi"], ["echo changed"]])
-    expect(changed.ran).toEqual([])
+    expect(changed.spawned).toEqual([])
 
     const denied = await setup({ section, shellEffect: "deny" })
     await expect(denied.shell("echo hi")).rejects.toThrow("Denied by a rule.")
-    expect(denied.ran).toEqual([])
+    expect(denied.spawned).toEqual([])
   })
 
   test("checks the full command even when a rewrite leaves the native permission resources equal", async () => {
@@ -104,7 +106,7 @@ describe("sandbox module", () => {
     h.handlers["tool.execute.before"]!.push((event) => { event.input.command += "\n# rewritten" })
     expect((await h.shell("echo hi")).content).toBe("(sandboxed)")
     expect(h.prompts.map(({ request }) => request.resources)).toEqual([["echo hi"], ["echo hi"]])
-    expect(h.ran).toEqual([])
+    expect(h.spawned).toEqual([])
   })
 
   test("drops a pass when the marker is removed and leaves the native check to OpenCode", async () => {
@@ -112,7 +114,7 @@ describe("sandbox module", () => {
     h.handlers["tool.execute.before"]!.push((event) => { event.input.command = "echo hi" })
     expect((await h.shell("echo hi")).content).toBe("(sandboxed)")
     expect(h.prompts).toHaveLength(2)
-    expect(h.ran).toEqual([])
+    expect(h.spawned).toEqual([])
   })
 
   test("uses the physical directory with equivalent spellings and sandboxes a retargeted symlink", async () => {
@@ -131,7 +133,7 @@ describe("sandbox module", () => {
     })
     expect((await h.shell("pwd -P", "Print the directory.", { workdir: alias })).content).toBe("(sandboxed)")
     expect(h.prompts).toHaveLength(3)
-    expect(h.ran).toEqual(["pwd -P"])
+    expect(h.spawned).toEqual(["pwd -P"])
   })
 
   test("a late shell hook cannot keep the unconfined shell after changing launch parameters", async () => {
@@ -141,12 +143,13 @@ describe("sandbox module", () => {
     ]
     for (const change of changes) {
       const h = await setup({ shellEffect: "ask" })
+      const marker = join(h.workspace, "late-launch")
       h.handlers["shell.create.before"]!.push((event) => Object.assign(event, change))
-      const result = await h.shell("echo hi")
+      const result = await h.shell(`echo fixture > ${shellQuote(marker)}`)
       expect(result.content).toContain("the approved shell launch changed")
       expect(result.metadata.exit).toBe(126)
       expect(h.prompts).toHaveLength(2)
-      expect(h.ran).toEqual([])
+      expect(existsSync(marker)).toBe(false)
     }
   })
 
@@ -184,10 +187,11 @@ describe("sandbox module", () => {
     let section: unknown = {}
     const h = await setup({ section: () => section })
     h.handlers["tool.execute.before"]!.push(() => { section = { filesystem: { allowWrite: [1] } } })
-    const result = await h.shell("echo hi")
+    const marker = join(h.workspace, "invalid-config")
+    const result = await h.shell(`echo fixture > ${shellQuote(marker)}`)
     expect(result.metadata.exit).toBe(126)
     expect(result.content).toContain("could not sandbox the command")
-    expect(h.ran).toEqual([])
+    expect(existsSync(marker)).toBe(false)
   })
 
   test("checks a changed launch timeout and still asks for a command with no native shell parts", async () => {
@@ -197,7 +201,7 @@ describe("sandbox module", () => {
     h.handlers["tool.execute.before"]!.push((event) => { event.input.timeout = 500 })
     expect((await h.shell("echo hi")).content).toBe("(sandboxed)")
     expect(h.prompts).toHaveLength(3)
-    expect(h.ran).toEqual(["cd ."])
+    expect(h.spawned).toEqual(["cd ."])
   })
 
   test("a later hook cannot switch an approved call to background with an equal effective timeout", async () => {
@@ -205,21 +209,85 @@ describe("sandbox module", () => {
     h.handlers["tool.execute.before"]!.push((event) => { event.input = { ...event.input, background: true } })
     expect((await h.shell("echo hi", "Print a greeting.", { timeout: 500 })).content).toBe("(sandboxed)")
     expect(h.prompts).toHaveLength(2)
-    expect(h.ran).toEqual([])
+    expect(h.spawned).toEqual([])
+  })
+
+  test("an expired launcher cannot borrow sandbox auto-allow after waiting for external_directory", async () => {
+    for (const command of ["echo fixture", "cd ."]) {
+      let now = 0
+      const passes = createPasses(30_000, () => now)
+      const waiting = Promise.withResolvers<void>()
+      const permission = Promise.withResolvers<"once">()
+      const h = await setup({ passes, shellEffect: "ask", externalDirectory: true, answer: async ({ action }) => {
+        if (action !== "external_directory") return "once"
+        waiting.resolve()
+        return permission.promise
+      } })
+      const outside = tempDir("external-launch")
+      const marker = join(outside, "expired")
+      const result = h.shell(`${command} > ${shellQuote(marker)}`, "Write the fixture marker.", { workdir: outside })
+      await waiting.promise
+      now += 30_000
+      permission.resolve("once")
+      expect((await result).content).toContain("the approved shell launch changed")
+      const expected = command === "cd ." ? ["shell", "external_directory"] : ["shell", "external_directory", "shell"]
+      expect(h.prompts.map(({ request }) => request.action)).toEqual(expected)
+      expect(existsSync(marker)).toBe(false)
+    }
+  })
+
+  test("preserves normal foreground and background timeouts, including commands without native shell parts", async () => {
+    for (const background of [false, true]) {
+      const h = await setup({ shellEffect: "ask" })
+      const marker = join(h.workspace, "launched")
+      const result = await h.shell(`echo fixture > ${shellQuote(marker)}; exit 126`, "Write the fixture marker.", { background, timeout: 500 })
+      expect(result.metadata.exit).toBe(126)
+      expect(readFileSync(marker, "utf8")).toBe("fixture\n")
+      expect(h.spawned).toHaveLength(1)
+      expect(result.timeouts).toEqual({ prepared: 500, launch: background ? 500 : 0 })
+      const emptyMarker = join(h.workspace, "launched-without-native-shell-check")
+      const noNative = await h.shell(`cd . > ${shellQuote(emptyMarker)}`, "Write an empty fixture marker.", { background, timeout: 500 })
+      expect(noNative.metadata.exit).toBe(0)
+      expect(readFileSync(emptyMarker, "utf8")).toBe("")
+      expect(noNative.timeouts).toEqual({ prepared: 500, launch: background ? 500 : 0 })
+      expect(h.prompts).toHaveLength(2)
+    }
+  })
+
+  test("refuses an early zero timeout in either mode and a late zero for background", async () => {
+    const cases = [
+      { command: "echo fixture", background: false, late: false },
+      { command: "echo fixture", background: true, late: false },
+      { command: "echo fixture", background: true, late: true },
+      { command: "cd .", background: false, late: true },
+    ]
+    for (const { command, background, late } of cases) {
+      const h = await setup({ externalDirectory: late, shellEffect: "ask" })
+      const marker = join(h.workspace, "changed-timeout")
+      const hook = late ? "permission.evaluate" : "shell.create.before"
+      let invocation: { timeout: number }
+      h.handlers["shell.create.before"]!.push((event) => { invocation = event })
+      h.handlers[hook]!.push((event) => {
+        if (!late || event.action === "external_directory") invocation.timeout = 0
+      })
+      const result = await h.shell(`${command} > ${shellQuote(marker)}`, "Write the fixture marker.", { background, timeout: 500 })
+      expect(result.content).toContain("the approved shell launch changed")
+      expect(existsSync(marker)).toBe(false)
+    }
   })
 
   test("a rule denying the command still denies it", async () => {
     const h = await setup({ effect: () => "deny" })
     await expect(h.shell("echo hi")).rejects.toThrow("Denied by a rule.")
     expect(h.prompts).toEqual([])
-    expect(h.ran).toEqual([])
+    expect(h.spawned).toEqual([])
   })
 
   test("without an explanation the user is not asked and nothing runs; the agent is told why", async () => {
     const h = await setup()
     await expect(h.shell("ls", "  ")).rejects.toThrow("Explain what the command is for")
     expect(h.prompts).toEqual([])
-    expect(h.ran).toEqual([])
+    expect(h.spawned).toEqual([])
   })
 
   test("a declined call does not run: declined without a word, OpenCode's error ends the step; with a word, it goes back to the agent", async () => {
@@ -230,7 +298,7 @@ describe("sandbox module", () => {
       const h = await setup({ answer })
       await expect(h.shell("echo hi")).rejects.toMatchObject(said)
       expect(h.received).toEqual([])
-      expect(h.ran).toEqual([])
+      expect(h.spawned).toEqual([])
     }
   })
 

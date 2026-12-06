@@ -39,7 +39,7 @@ export const toolError = (message: string) => Object.assign(new Error(message), 
 /** What OpenCode's permission check rejects with when the user declines without a word: it ends the agent's step. */
 export const declined = () => Object.assign(new Error(""), { _tag: "Permission.DeclinedError" })
 
-export function harness(options: { reply?: () => Promise<string>; answer?: Answer | ((request: Request) => Promise<Answer>); effect?: (request: Request) => string; shellEffect?: string; storage?: Map<string, any>; mcpServers?: readonly string[] } = {}) {
+export function harness(options: { reply?: () => Promise<string>; answer?: Answer | ((request: Request) => Promise<Answer>); effect?: (request: Request) => string; shellEffect?: string; externalDirectory?: boolean; storage?: Map<string, any>; mcpServers?: readonly string[] } = {}) {
   const workspace = tempDir("plugin")
   const handlers: Record<string, Hook[]> = {}
   const hooks: string[] = []
@@ -49,7 +49,7 @@ export function harness(options: { reply?: () => Promise<string>; answer?: Answe
   const decided: { request: Request; effect: string; message?: string }[] = []
   const reviews: { prompt: string; model: unknown }[] = []
   const received: unknown[] = []
-  const ran: string[] = []
+  const spawned: string[] = []
   let call: { id: string; input: Record<string, unknown> } | undefined
   let calls = 0
   let requests = 0
@@ -147,19 +147,33 @@ export function harness(options: { reply?: () => Promise<string>; answer?: Answe
     const timeout = input.background ? input.timeout ?? 0 : input.timeout || 120_000
     const event = { command: input.command, cwd: input.workdir ?? workspace, timeout, shell: "/bin/sh", env: {} as Record<string, string> }
     await run("shell.create.before", event)
+    event.env.AGENT = "1"
+    event.env.OPENCODE = "1"
+    event.env.AI_AGENT ||= "opencode"
+    event.env.OPENCODE_SESSION_ID = "s"
     const workdir = event.cwd === "~" ? homedir() : event.cwd.startsWith("~/") ? join(homedir(), event.cwd.slice(2)) : event.cwd
     const cwd = event.cwd = resolve(workspace, workdir)
+    const preparedTimeout = event.timeout
     const parsed = await Effect.runPromise(ShellParse.scan(event.command, event.shell, cwd)).catch(() => undefined)
+    const source = { type: "tool", messageID: "m", id }
+    if (options.externalDirectory) await request({
+      sessionID: "s", agent: "build", action: "external_directory", resources: [join(cwd, "*")], source,
+    })
     if (parsed?.commands.length) await request({
       sessionID: "s", agent: "build", action: "shell", resources: parsed.commands.map(({ resource }) => resource),
-      save: parsed.commands.map(({ save }) => save), source: { type: "tool", messageID: "m", id },
+      save: parsed.commands.map(({ save }) => save), source,
     }, options.shellEffect ?? "allow")
+    if (!input.background) event.timeout = 0
     if (event.shell !== "/bin/sh" && !Object.getOwnPropertyDescriptor(event, "shell")?.get) {
       return { content: "(sandboxed)", metadata: { status: "completed", exit: 0 } }
     }
+    spawned.push(event.command)
     const out = Bun.spawnSync([event.shell, "-c", event.command], { cwd, env: event.env })
-    if (out.exitCode !== 126) ran.push(event.command)
-    return { content: out.stdout.toString().trim() || out.stderr.toString().trim(), metadata: { status: "completed", exit: out.exitCode } }
+    return {
+      content: out.stdout.toString().trim() || out.stderr.toString().trim(),
+      metadata: { status: "completed", exit: out.exitCode },
+      timeouts: { prepared: preparedTimeout, launch: event.timeout },
+    }
   }
   /** A shell call as the agent makes it; unsandboxed unless `extra` says otherwise. */
   async function shell(command: string, explanation = "Say hi; read-only.", extra: Record<string, unknown> = {}) {
@@ -176,5 +190,5 @@ export function harness(options: { reply?: () => Promise<string>; answer?: Answe
     await run("tool.execute.after", after)
     return after.result
   }
-  return { ctx, workspace, hooks, handlers, prompts, decided, reviews, received, ran, shellInfo, request, shell, shellTool, run, storage, saved, emit }
+  return { ctx, workspace, hooks, handlers, prompts, decided, reviews, received, spawned, shellInfo, request, shell, shellTool, run, storage, saved, emit }
 }
