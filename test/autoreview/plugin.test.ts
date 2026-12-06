@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { setupAutoReview, withFirstLine } from "../../src/autoreview/index.ts"
 import { reviewLogPath } from "../../src/autoreview/log.ts"
@@ -41,12 +41,14 @@ describe("auto review module", () => {
 
   test("leaves requests the rules allow or deny alone, unreviewed", async () => {
     const h = await setup()
+    const hosts = spyOn(h.ctx.mcp, "list")
     for (const effect of ["allow", "deny"]) {
       const event: Evaluation = { ...edit(), effect }
       await h.run("permission.evaluate", event)
       expect(event).toEqual({ ...edit(), effect })
     }
     expect(h.reviews).toEqual([])
+    expect(hosts).not.toHaveBeenCalled()
     const denied = { ...edit(), resources: [rememberPattern()], effect: "deny" }
     await h.run("permission.evaluate", denied)
     expect(denied.effect).toBe("deny")
@@ -461,9 +463,124 @@ describe("under T3 Code", () => {
   test("with auto review off, does not read T3's mode", async () => {
     let reads = 0
     const h = await setup({ ...t3, section: () => undefined, t3Mode: () => { reads++; return { mode: "auto" } } })
+    const hosts = spyOn(h.ctx.mcp, "list")
     await h.request(edit())
     expect(reads).toBe(0)
+    expect(hosts).not.toHaveBeenCalled()
     expect(h.prompts).toHaveLength(1)
+  })
+})
+
+describe("the automated review deadline", () => {
+  test("keeps one elapsed-time budget through host discovery, mode and transcript collection", async () => {
+    let now = 0
+    restore.push(spyOn(performance, "now").mockImplementation(() => now))
+    const h = await setup({
+      section: () => ({ ...SECTION, escalationMode: "deny", timeoutMs: 5_000 }),
+      mcpServers: ["t3-code-thread"],
+      t3Mode: () => { now += 1_200; return { mode: "auto" } },
+      reply: async () => "<decision>allow</decision>",
+    })
+    const list = h.ctx.mcp.list
+    const context = h.ctx.session.context
+    h.ctx.mcp.list = async () => { now += 1_500; return list() }
+    h.ctx.session.context = async () => { now += 2_400; return context() }
+    await expect(h.request(edit())).rejects.toThrow("no verdict within 5 seconds")
+    expect(now).toBe(5_100)
+    expect(h.reviews).toEqual([])
+    expect(h.prompts).toEqual([])
+  })
+
+  test("denies a stalled host, mode or transcript lookup without resuming late work", async () => {
+    const timeout = review.withTimeout
+    restore.push(spyOn(review, "withTimeout").mockImplementation((run, ms) => timeout(run, ms === 5_000 ? 15 : ms)))
+    for (const stage of ["host", "mode", "context"]) {
+      const entered = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      const phases: string[] = []
+      const check = async (phase: string) => {
+        phases.push(phase)
+        if (phase !== stage) return
+        entered.resolve()
+        await release.promise
+      }
+      const h = await setup({
+        section: () => ({ ...SECTION, escalationMode: "deny", timeoutMs: 5_000 }),
+        mcpServers: ["t3-code-thread"],
+        t3Mode: async () => { await check("mode"); return { mode: "auto" } },
+        reply: async () => "<decision>allow</decision>",
+      })
+      const list = h.ctx.mcp.list
+      const context = h.ctx.session.context
+      h.ctx.mcp.list = async () => { await check("host"); return list() }
+      h.ctx.session.context = async () => { await check("context"); return context() }
+      const marker = join(h.workspace, "review-authorized")
+      const result = h.request(edit()).then(() => {
+        writeFileSync(marker, "fixture")
+        return "allowed"
+      }, (error: Error) => error.message)
+      try {
+        await entered.promise
+        expect(await Promise.race([result, Bun.sleep(150).then(() => "still waiting")])).toContain("no verdict within 5 seconds")
+      } finally {
+        release.resolve()
+        await result
+      }
+      await Bun.sleep(0)
+      expect(phases.at(-1)).toBe(stage)
+      expect(h.prompts).toEqual([])
+      expect(h.reviews).toEqual([])
+      expect(existsSync(marker)).toBe(false)
+      const last = JSON.parse(readFileSync(reviewLogPath(), "utf8").trim().split("\n").at(-1)!)
+      expect(last).toMatchObject({ outcome: "timeout", rounds: 0 })
+    }
+  })
+
+  test("checks elapsed time after a synchronous host-mode read before starting the model", async () => {
+    const timeout = review.withTimeout
+    restore.push(spyOn(review, "withTimeout").mockImplementation((run, ms) => timeout(run, ms === 5_000 ? 10 : ms)))
+    const h = await setup({
+      section: () => ({ ...SECTION, escalationMode: "deny", timeoutMs: 5_000 }),
+      mcpServers: ["t3-code-thread"],
+      t3Mode: () => { Bun.sleepSync(25); return { mode: "auto" } },
+      reply: async () => "<decision>allow</decision>",
+    })
+    await expect(h.request(edit())).rejects.toThrow("no verdict within 5 seconds")
+    expect(h.reviews).toEqual([])
+    expect(h.prompts).toEqual([])
+  })
+
+  test("asks once without retrying a stalled host lookup and waits for the human outside the deadline", async () => {
+    const timeout = review.withTimeout
+    let budgets = 0
+    restore.push(spyOn(review, "withTimeout").mockImplementation((run, ms) => timeout(run, budgets++ === 0 ? 15 : ms)))
+    const card = Promise.withResolvers<string>()
+    const answer = Promise.withResolvers<"once">()
+    let calls = 0
+    let finished = false
+    const h = await setup({
+      answer: async (request) => {
+        card.resolve(request.resources[0] ?? "")
+        return answer.promise
+      },
+    })
+    const host = Promise.withResolvers<Awaited<ReturnType<typeof h.ctx.mcp.list>>>()
+    h.ctx.mcp.list = () => { calls++; return host.promise }
+    const result = h.request(edit()).finally(() => { finished = true })
+    try {
+      expect(await Promise.race([card.promise, Bun.sleep(150).then(() => "no card")])).toBe(edit().resources[0]!)
+      await Bun.sleep(25)
+      expect(finished).toBe(false)
+      expect(h.prompts).toHaveLength(1)
+      expect(h.prompts[0]!.message).toContain("no verdict within 60 seconds")
+    } finally {
+      host.resolve({ location: { directory: h.workspace }, data: [] })
+      answer.resolve("once")
+      await result
+    }
+    expect(calls).toBe(1)
+    expect(h.reviews).toEqual([])
+    expect(h.decided.at(-1)?.effect).toBe("allow")
   })
 })
 

@@ -37,7 +37,7 @@ type Database = import("bun:sqlite").Database
  * the next one. Anything that keeps the mode from being read is returned as
  * `unknown`, and the caller leaves the request to T3.
  */
-export async function t3ThreadMode(nativeSessionID: string, env: Record<string, string | undefined> = process.env): Promise<T3ThreadMode> {
+export async function t3ThreadMode(nativeSessionID: string, env: Record<string, string | undefined> = process.env, checkDeadline = () => {}): Promise<T3ThreadMode> {
   const file = join(t3StateDir(env), "statev2.sqlite")
   if (!existsSync(file)) return { unknown: `no T3 state database at ${file}` }
   let open: typeof import("bun:sqlite").Database
@@ -46,10 +46,12 @@ export async function t3ThreadMode(nativeSessionID: string, env: Record<string, 
   } catch {
     return { unknown: "this runtime has no bun:sqlite to read T3's state database" }
   }
+  checkDeadline()
   let database: Database | undefined
   try {
     database = new open(file, { readonly: true })
     database.run("PRAGMA busy_timeout = 1000")
+    checkDeadline()
     const session = database.query<{ thread: string | null }, [string]>(
       "select p.thread_id as thread from orchestration_v2_projection_provider_threads p where json_extract(p.payload_json, '$.nativeThreadRef.nativeId') = ? order by p.updated_at desc limit 1",
     ).get(nativeSessionID)
@@ -59,6 +61,7 @@ export async function t3ThreadMode(nativeSessionID: string, env: Record<string, 
     )
     let id: string | null = session.thread
     for (let depth = 0; id !== null; depth++) {
+      checkDeadline()
       if (depth >= 32) return { unknown: "the thread chain is too deep" }
       const row = thread.get(id)
       if (!row) return { unknown: `thread ${id} has no row` }
@@ -69,6 +72,7 @@ export async function t3ThreadMode(nativeSessionID: string, env: Record<string, 
     }
     return { unknown: "the thread chain has no end" }
   } catch (error) {
+    checkDeadline()
     return { unknown: `could not read T3's state database (${error instanceof Error ? error.message : String(error)})` }
   } finally {
     try {

@@ -150,18 +150,22 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
    * so it cannot pin a session to the wrong host.
    */
   const t3Hosts = new Map<string, boolean>()
-  async function isT3(sessionID: string): Promise<boolean> {
+  async function isT3(sessionID: string, checkDeadline: () => void): Promise<boolean> {
     const known = t3Hosts.get(sessionID)
     if (known !== undefined) return known
+    let found: boolean
     try {
       const listed = await ctx.mcp?.list({ location: { directory: workspace } })
-      const found = listed?.data.some((server) => server.name.startsWith(T3_MCP_PREFIX)) ?? false
-      t3Hosts.set(sessionID, found)
-      return found
+      checkDeadline()
+      found = listed?.data.some((server) => server.name.startsWith(T3_MCP_PREFIX)) ?? false
     } catch {
       // Unknown host: leave the card as OpenCode draws it.
+      checkDeadline()
       return false
     }
+    checkDeadline()
+    t3Hosts.set(sessionID, found)
+    return found
   }
 
   /** Sessions already logged as having no readable T3 mode: one line per session. */
@@ -175,9 +179,9 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
    * logged once per session. The mode is read on every request, so a switch
    * applies to the next one; outside T3 nothing changes.
    */
-  async function leavesToT3(sessionID: string): Promise<boolean> {
-    if (!(await isT3(sessionID))) return false
-    const read = options.t3Mode ? await options.t3Mode(sessionID) : await t3ThreadMode(sessionID)
+  async function leavesToT3(sessionID: string, checkDeadline: () => void): Promise<boolean> {
+    const read = options.t3Mode ? await options.t3Mode(sessionID) : await t3ThreadMode(sessionID, process.env, checkDeadline)
+    checkDeadline()
     if ("mode" in read) return read.mode !== "auto"
     if (!modeUnknown.has(sessionID)) {
       modeUnknown.add(sessionID)
@@ -186,70 +190,85 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
     return true
   }
 
-  /** How the review ended; a failure or a timeout is an outcome too, never an error. */
-  async function review(
-    event: { readonly sessionID: string; readonly source?: { readonly id: string } },
-    config: AutoReviewConfig,
-    action: string,
-  ) {
+  /** Automatic decision under one deadline. A timely T3 handoff needs no verdict. */
+  async function review(event: PermissionEvaluation, config: AutoReviewConfig | Error, timeoutMs: number) {
     const progress = reviewProgress()
-    const stats = { phase: "context", contextMs: 0, prepareMs: 0, promptTokens: 0, omitted: 0, truncated: 0, instructionsHash: "", scopeHash: "" }
+    const stats = { phase: "host", contextMs: 0, prepareMs: 0, promptTokens: 0, omitted: 0, truncated: 0, instructionsHash: "", scopeHash: "" }
     let sandboxViolationsCount = 0
     let phaseStarted = Date.now()
+    let t3 = false
+    let action: string | undefined
     let result: Review
     try {
-      result = (await withTimeout(async (signal) => {
-      // The call is already in the session's messages; it goes last, as the action.
-      let started = Date.now()
-      const messages = options.context ? await options.context(event.sessionID, signal) : await ctx.session.context({ sessionID: event.sessionID }, { signal }) as readonly unknown[]
-      const permissions = await rememberedPermissions(ctx.storage, event.sessionID, signal)
-      signal.throwIfAborted()
-      stats.contextMs = Date.now() - started
-      stats.phase = "prepare"
-      phaseStarted = Date.now()
-      started = Date.now()
-      let writeScope: WriteScope | undefined
-      try { writeScope = options.writeScope?.() } catch { /* Unknown settings are reported as unavailable. */ }
-      let given: Instruction[] = []
-      try {
-        const denyRead = options.unreadable?.()
-        if (denyRead !== undefined) given = instructions(workspace, denyRead, { project: ctx.location.project.directory })
-      } catch { /* Continue review without files when the read policy is unavailable. */ }
-      stats.instructionsHash = fingerprint(JSON.stringify(given))
-      stats.scopeHash = fingerprint(JSON.stringify(writeScope ?? null))
-      const entries = transcriptEntries(messages, event.source?.id, config.answerSource, config.toolAnswers, config.messageAnswers)
-      sandboxViolationsCount = entries.reduce((count, entry) => count + (entry.sandboxViolationsCount ?? 0), 0)
-      const prompt = reviewPrompt({
-        policy: config.policy,
-        cwd: workspace,
-        instructions: given,
-        transcript: renderTranscript(entries, stats),
-        action,
-        ...(writeScope && { writeScope }),
-        processes: processes.forSession(event.sessionID),
-        permissions,
-      })
-      stats.prepareMs = Date.now() - started
-      stats.promptTokens = approxTokens(prompt)
-      stats.phase = "model"
-      // The reviewer reads nothing when the unreadable paths are unknown.
-      const lookAt = (lookup: Parameters<typeof look>[0]) => {
+      const completed = await withTimeout(async (signal, checkDeadline): Promise<Review | false> => {
+        action = actionLine(event, options.shellReview?.(event))
+        checkDeadline()
+        t3 = await isT3(event.sessionID, checkDeadline)
+        checkDeadline()
+        if (t3 && await leavesToT3(event.sessionID, checkDeadline)) return false
+        checkDeadline()
+        if (config instanceof Error) {
+          return { outcome: { kind: "error", error: `Invalid autoReview configuration: ${truncate(config.message, 50)}` }, rounds: 0 }
+        }
+        // The call is already in the session's messages; it goes last, as the action.
+        stats.phase = "context"
+        phaseStarted = Date.now()
+        const messages = options.context ? await options.context(event.sessionID, signal) : await ctx.session.context({ sessionID: event.sessionID }, { signal }) as readonly unknown[]
+        checkDeadline()
+        const permissions = await rememberedPermissions(ctx.storage, event.sessionID, checkDeadline)
+        checkDeadline()
+        stats.contextMs = Date.now() - phaseStarted
+        stats.phase = "prepare"
+        phaseStarted = Date.now()
+        let writeScope: WriteScope | undefined
+        try { writeScope = options.writeScope?.() } catch { /* Unknown settings are reported as unavailable. */ }
+        checkDeadline()
+        let given: Instruction[] = []
         try {
-          signal.throwIfAborted()
           const denyRead = options.unreadable?.()
-          if (denyRead !== undefined) return look(lookup, { cwd: workspace, denyRead, process: (pid) => processes.inspect(pid, event.sessionID) })
-        } catch { /* Stop the lookup if the current policy cannot be applied. */ }
-        return "Not read: which paths are kept unreadable is unknown."
-      }
-      const ask = async (text: string, signal: AbortSignal) => (await (options.generate ? options.generate({ prompt: text, model: config.model }, signal) : ctx.generate.text({ prompt: text, model: config.model }, { signal }))).text
-      return runReview(prompt, ask, lookAt, { signal, progress })
-      }, config.timeoutMs)) ?? { outcome: { kind: "timeout" }, rounds: progress.rounds, ...(progress.answer !== undefined && { answer: progress.answer }) }
+          checkDeadline()
+          if (denyRead !== undefined) given = instructions(workspace, denyRead, { project: ctx.location.project.directory })
+        } catch { /* Continue review without files when the read policy is unavailable. */ }
+        checkDeadline()
+        stats.instructionsHash = fingerprint(JSON.stringify(given))
+        stats.scopeHash = fingerprint(JSON.stringify(writeScope ?? null))
+        const entries = transcriptEntries(messages, event.source?.id, config.answerSource, config.toolAnswers, config.messageAnswers)
+        sandboxViolationsCount = entries.reduce((count, entry) => count + (entry.sandboxViolationsCount ?? 0), 0)
+        const prompt = reviewPrompt({
+          policy: config.policy,
+          cwd: workspace,
+          instructions: given,
+          transcript: renderTranscript(entries, stats),
+          action,
+          ...(writeScope && { writeScope }),
+          processes: processes.forSession(event.sessionID),
+          permissions,
+        })
+        stats.prepareMs = Date.now() - phaseStarted
+        stats.promptTokens = approxTokens(prompt)
+        checkDeadline()
+        stats.phase = "model"
+        // The reviewer reads nothing when the unreadable paths are unknown.
+        const lookAt = (lookup: Parameters<typeof look>[0]) => {
+          try {
+            const denyRead = options.unreadable?.()
+            checkDeadline()
+            if (denyRead !== undefined) return look(lookup, { cwd: workspace, denyRead, process: (pid) => processes.inspect(pid, event.sessionID) })
+          } catch { /* Stop the lookup if the current policy cannot be applied. */ }
+          checkDeadline()
+          return "Not read: which paths are kept unreadable is unknown."
+        }
+        const ask = async (text: string, signal: AbortSignal) => (await (options.generate ? options.generate({ prompt: text, model: config.model }, signal) : ctx.generate.text({ prompt: text, model: config.model }, { signal }))).text
+        return runReview(prompt, ask, lookAt, { signal, progress, checkDeadline })
+      }, timeoutMs)
+      if (completed === false) return
+      result = completed ?? { outcome: { kind: "timeout" }, rounds: progress.rounds, ...(progress.answer !== undefined && { answer: progress.answer }) }
     } catch (error) {
       result = { outcome: { kind: "error", error: truncate(error instanceof Error ? error.message : String(error), 50) }, rounds: progress.rounds, ...(progress.answer !== undefined && { answer: progress.answer }) }
     }
     if (stats.phase === "context") stats.contextMs = Date.now() - phaseStarted
     if (stats.phase === "prepare") stats.prepareMs = Date.now() - phaseStarted
-    return { ...result, stats, sandboxViolationsCount, calls: progress.calls.map(({ started, ...call }, index) => ({ ...call, ...(result.outcome.kind === "timeout" && index === progress.calls.length - 1 && call.status !== "completed" ? { ms: Date.now() - started, status: "timeout" } : call.status === "running" ? { ms: Date.now() - started, status: "interrupted" } : {}) })), lookups: progress.lookups, repairs: progress.repairs }
+    return { ...result, action, t3, stats, sandboxViolationsCount, calls: progress.calls.map(({ started, ...call }, index) => ({ ...call, ...(result.outcome.kind === "timeout" && index === progress.calls.length - 1 && call.status !== "completed" ? { ms: Date.now() - started, status: "timeout" } : call.status === "running" ? { ms: Date.now() - started, status: "interrupted" } : {}) })), lookups: progress.lookups, repairs: progress.repairs }
   }
 
   /** The line on the prompt saying why the review left the request to the user. */
@@ -285,19 +304,16 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
     // Off, OpenCode asks as it would; on but unusable, the user answers on this module's prompt unreviewed.
     const { config, escalationMode } = autoReview()
     if (config === undefined) return
-    // Under T3, only its Auto mode is ours to review; every other mode is T3's own question.
-    if (await leavesToT3(event.sessionID)) return
-    let outcome: Outcome
     const reviewID = randomUUID()
     const started = Date.now()
     const base = { schemaVersion: 2, reviewID, time: new Date(started).toISOString(), sessionID: event.sessionID, ...(event.source && { callID: event.source.id }), cwd: workspace, action: event.action, resources: truncate(event.resources.join("\n"), 500), codeRevision: reviewRevision, opencodeVersion: ctx.app.version }
     const unsandboxed = atPath(event.metadata, "input.unsandboxed")
     const reviewFields = { ...base, type: "review", escalationMode, ...(typeof unsandboxed === "boolean" && { unsandboxed }) }
     const timeoutMs = config instanceof Error ? REVIEW_TIMEOUT_MS : config.timeoutMs
-    const action = actionLine(event, options.shellReview?.(event))
+    const done = await review(event, config, timeoutMs)
+    if (!done) return // T3 handles the request in this mode.
+    const { outcome } = done
     if (!(config instanceof Error)) {
-      const done = await review(event, config, action)
-      outcome = done.outcome
       logReview({
         ...reviewFields,
         policyHash: fingerprint(config.policy),
@@ -323,8 +339,9 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
         return
       }
     } else {
-      outcome = { kind: "error", error: `Invalid autoReview configuration: ${truncate(config.message, 50)}` }
-      logReview({ ...reviewFields, escalatedTo: escalationMode, outcome: "error", error: outcome.error, ms: Date.now() - started, rounds: 0 })
+      logReview({ ...reviewFields, escalatedTo: escalationMode, outcome: outcome.kind,
+        ...(outcome.kind === "error" && { error: outcome.error }), ms: Date.now() - started, rounds: 0,
+      })
     }
     const message = [event.message, `${REVIEW}${why(outcome, timeoutMs)}`].filter(Boolean).join("\n")
     if (escalationMode === "deny") {
@@ -341,13 +358,13 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
     // T3 Code's card draws the action itself when the request has no resources,
     // so the action takes the resources' place there; the real targets stay in
     // the receipt either way.
-    const shown = (await isT3(event.sessionID)) && message
+    const shown = done.t3 && message
       ? [...(event.resources.length === 0 ? [event.action] : event.resources), message]
       : [...event.resources]
     const prompt: StandIn = {
       message,
       sessionID: event.sessionID, action: event.action, resources: [...event.resources], shown,
-      details: action, receipt,
+      details: done.action ?? actionLine(event), receipt,
     }
     standIns.set(stand, prompt)
     const prompted = Date.now()

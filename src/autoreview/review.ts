@@ -533,21 +533,24 @@ export interface ReviewProgress {
 export const reviewProgress = (): ReviewProgress => ({ rounds: 0, calls: [], lookups: [], repairs: 0 })
 
 /** Asks the model, doing the lookups it asks for between rounds, until an answer has a verdict or the lookups run out. */
-export async function runReview(prompt: string, ask: (prompt: string, signal: AbortSignal) => Promise<string>, lookAt: (lookup: Lookup) => string, options: { signal?: AbortSignal; progress?: ReviewProgress } = {}): Promise<Review> {
+export async function runReview(prompt: string, ask: (prompt: string, signal: AbortSignal) => Promise<string>, lookAt: (lookup: Lookup) => string, options: { signal?: AbortSignal; progress?: ReviewProgress; checkDeadline?: () => void } = {}): Promise<Review> {
   const signal = options.signal ?? new AbortController().signal
+  const checkDeadline = options.checkDeadline ?? (() => signal.throwIfAborted())
   const progress = options.progress ?? reviewProgress()
   let text = prompt
   let looked = 0
   for (;;) {
-    signal.throwIfAborted()
+    checkDeadline()
+    const promptTokens = approxTokens(text)
+    checkDeadline()
     const started = Date.now()
-    const call: ReviewProgress["calls"][number] = { started, ms: 0, promptTokens: approxTokens(text), status: "running" }
+    const call: ReviewProgress["calls"][number] = { started, ms: 0, promptTokens, status: "running" }
     progress.calls.push(call)
     progress.rounds++
     let answer: string
     try {
       answer = await ask(text, signal)
-      signal.throwIfAborted()
+      checkDeadline()
       call.status = "completed"
     } catch (error) {
       call.status = "error"
@@ -569,26 +572,38 @@ export async function runReview(prompt: string, ask: (prompt: string, signal: Ab
     }
     if (looked >= LOOK_ROUNDS) return { outcome: { kind: "kept-looking" }, rounds: progress.rounds, answer }
     const results = lookups.map((lookup) => {
-      signal.throwIfAborted()
+      checkDeadline()
       const started = Date.now()
       const text = lookAt(lookup)
       progress.lookups.push({ kind: lookup.kind, target: lookup.kind === "process" ? String(lookup.pid) : lookup.path, ms: Date.now() - started, tokens: approxTokens(text) })
       return { lookup, text }
     })
-    signal.throwIfAborted()
+    checkDeadline()
     text = withLookups(text, ++looked, results)
   }
 }
 
-/** Resolves to undefined once the time is up. */
-export function withTimeout<T>(run: (signal: AbortSignal) => Promise<T>, ms: number): Promise<T | undefined> {
+/** Resolves to undefined once the time is up, including when work delays the timer callback. */
+export function withTimeout<T>(run: (signal: AbortSignal, checkDeadline: () => void) => Promise<T>, ms: number): Promise<T | undefined> {
   const controller = new AbortController()
-  let timer: Parameters<typeof clearTimeout>[0]
-  const timeout = new Promise<undefined>((resolve) => {
-    timer = setTimeout(() => {
-      resolve(undefined)
-      controller.abort(new Error("Review deadline exceeded"))
-    }, ms)
+  const deadline = performance.now() + ms
+  const timeout = Promise.withResolvers<undefined>()
+  const expire = () => {
+    timeout.resolve(undefined)
+    controller.abort(new Error("Review deadline exceeded"))
+  }
+  const checkDeadline = () => {
+    if (performance.now() >= deadline) expire()
+    controller.signal.throwIfAborted()
+  }
+  const timer = setTimeout(expire, ms)
+  const work = Promise.resolve().then(async () => {
+    checkDeadline()
+    try {
+      return await run(controller.signal, checkDeadline)
+    } finally {
+      checkDeadline()
+    }
   })
-  return Promise.race([Promise.resolve().then(() => run(controller.signal)), timeout]).finally(() => clearTimeout(timer))
+  return Promise.race([work, timeout.promise]).finally(() => clearTimeout(timer))
 }

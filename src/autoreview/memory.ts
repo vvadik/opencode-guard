@@ -14,15 +14,16 @@ export const isRememberPattern = (resource: string): boolean => resource === PAT
 export const memoryPrefix = (sessionID: string): string => `autoReview:always:${sessionID}:`
 
 /** Each receipt has its own key, so concurrent answers cannot overwrite one another. */
-export async function rememberedPermissions(storage: Plugin.Context["storage"], sessionID: string, signal: AbortSignal): Promise<unknown[]> {
+export async function rememberedPermissions(storage: Plugin.Context["storage"], sessionID: string, checkDeadline: () => void): Promise<unknown[]> {
   const entries: unknown[] = []
   let after: string | undefined
   do {
-    signal.throwIfAborted()
+    checkDeadline()
     const page = await storage.scan({ prefix: memoryPrefix(sessionID), ...(after && { after }), limit: 100 })
+    checkDeadline()
     entries.push(...page.entries.map((entry) => entry.value))
     after = page.next
   } while (after)
-  signal.throwIfAborted()
+  checkDeadline()
   return entries
 }
