@@ -1,10 +1,10 @@
-import { readFileSync, statSync } from "node:fs"
+import { statSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { resolveConfigDir } from "../config.ts"
 import { boundedViolations, SANDBOX_VIOLATIONS } from "../sandbox/violations.ts"
 import { atPath, type MessageAnswerSource, type ToolAnswerSource } from "./config.ts"
-import { type Lookup, parseLookups, resolveReadablePath } from "./look.ts"
+import { type Lookup, parseLookups, READ_BYTES, readBytes, resolveReadablePath } from "./look.ts"
 
 /**
  * The auto review itself, a simplified Claude Code local auto-mode classifier: one
@@ -267,8 +267,14 @@ export function instructions(cwd: string, denyRead: readonly string[], explicitH
   return paths.flatMap((path) => {
     try {
       const target = resolveReadablePath(path, { cwd, home, denyRead })
-      if ("reason" in target || !statSync(target.path).isFile()) return []
-      return [`<file path="${path}">\n${readFileSync(target.path, "utf8")}\n</file>`]
+      if ("reason" in target) return []
+      const stat = statSync(target.path)
+      if (!stat.isFile() || stat.size > READ_BYTES) return []
+      // Skip the whole file if its length changed since stat, instead of
+      // supplying partial instructions. Read at most one byte past the size.
+      const bytes = readBytes(target.path, stat.size + 1)
+      if (bytes.length !== stat.size) return []
+      return [`<file path="${path}">\n${bytes.toString("utf8")}\n</file>`]
     } catch {
       return []
     }

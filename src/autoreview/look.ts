@@ -64,7 +64,7 @@ export interface LookOptions {
   readonly process?: (pid: number) => string
 }
 
-const READ_BYTES = 256 * 1024
+export const READ_BYTES = 256 * 1024
 /** Lines a read gives without a limit. */
 export const READ_LINES = 400
 const LIST_ENTRIES = 200
@@ -120,6 +120,17 @@ export function resolveReadablePath(requestPath: string, options: LookOptions): 
   return path === undefined ? { reason: "Not found." } : { path }
 }
 
+/** Read at most the given number of bytes from a path already checked for access. */
+export function readBytes(path: string, limit: number): Buffer {
+  const buffer = Buffer.alloc(limit)
+  const fd = openSync(path, "r")
+  try {
+    return buffer.subarray(0, readSync(fd, buffer, 0, limit, 0))
+  } finally {
+    closeSync(fd)
+  }
+}
+
 /** What a lookup finds, as text for the reviewer; a reason instead when it cannot be done. */
 export function look(lookup: Lookup, options: LookOptions): string {
   if (lookup.kind === "process") return options.process?.(lookup.pid) ?? "Process ownership is unavailable."
@@ -142,13 +153,7 @@ export function look(lookup: Lookup, options: LookOptions): string {
   }
   if (stat.isDirectory()) return "A directory: list it instead."
   if (!stat.isFile()) return "Not read: not a regular file."
-  const buffer = Buffer.alloc(Math.min(stat.size, READ_BYTES))
-  const fd = openSync(path, "r")
-  try {
-    readSync(fd, buffer, 0, buffer.length, 0)
-  } finally {
-    closeSync(fd)
-  }
+  const buffer = readBytes(path, Math.min(stat.size, READ_BYTES))
   if (buffer.subarray(0, 8192).includes(0)) return "Not read: a binary file."
   const lines = buffer.toString().split("\n")
   if (stat.size > READ_BYTES) lines.pop()

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { commandMatcher, loadAutoReview, readEscalationMode } from "../../src/autoreview/config.ts"
+import { READ_BYTES } from "../../src/autoreview/look.ts"
 import { actionLine, approxTokens, LOOK_ROUNDS, runReview, withLookups, instructions, parseVerdict, renderTranscript, reviewPrompt, transcriptEntries, truncate, withTimeout, reviewProgress } from "../../src/autoreview/review.ts"
 import { tempDir } from "../tmp.ts"
 
@@ -114,6 +115,19 @@ describe("instructions", () => {
     writeFileSync(join(cwd, "AGENTS.md"), "app")
     writeFileSync(join(home, "AGENTS.md"), "home")
     expect(instructions(cwd, [], home)).toEqual([`<file path="${join(home, ".config", "opencode", "AGENTS.md")}">\nglobal\n</file>`, `<file path="${join(cwd, "AGENTS.md")}">\napp\n</file>`])
+  })
+
+  test("omits an oversized AGENTS.md entirely and keeps a nearby readable file", () => {
+    const home = tempDir("instructions-size")
+    const parent = join(home, "project")
+    const cwd = join(parent, "app")
+    mkdirSync(cwd, { recursive: true })
+    writeFileSync(join(parent, "AGENTS.md"), Buffer.alloc(READ_BYTES + 1, "x"))
+    const readable = join(cwd, "AGENTS.md")
+    writeFileSync(readable, "ordinary instruction\n")
+    const files = instructions(cwd, [], home)
+    expect(files).toHaveLength(1)
+    expect(files[0]).toBe(`<file path="${readable}">\nordinary instruction\n\n</file>`)
   })
 })
 
