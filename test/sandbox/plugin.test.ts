@@ -400,6 +400,41 @@ describe("sandbox module", () => {
     expect(request.effect).toBe("deny")
   })
 
+  test("denies ambiguous edit targets even under an allow rule, including a mixed patch", async () => {
+    const h = await setup()
+    const ordinary = join(h.workspace, "ordinary.txt")
+    const ambiguous = join(h.workspace, "ambiguous.txt")
+    const dangling = join(h.workspace, "dangling.txt")
+    const loop = join(h.workspace, "loop")
+    writeFileSync(ordinary, "ordinary")
+    const original = join(h.workspace, "fixture.txt")
+    writeFileSync(original, "fixture")
+    linkSync(original, ambiguous)
+    symlinkSync(join(h.workspace, "missing.txt"), dangling)
+    symlinkSync(loop, loop)
+    for (const resources of [[ambiguous], [dangling], [join(loop, "new.txt")], [join(ordinary, "new.txt")]]) {
+      await expect(h.request({ sessionID: "s", action: "edit", resources }, "allow")).rejects.toThrow("ambiguous target")
+    }
+    await expect(h.request({ sessionID: "s", action: "edit", resources: [ordinary, ambiguous, "new.txt"] }, "allow")).rejects.toThrow("ambiguous target")
+    expect(h.prompts).toHaveLength(0)
+  })
+
+  test("keeps existing directories, regular files and new paths available under an allow rule", async () => {
+    const h = await setup()
+    const path = join(h.workspace, "ordinary.txt")
+    const directory = join(h.workspace, "directory")
+    writeFileSync(path, "fixture")
+    mkdirSync(directory)
+    symlinkSync(directory, join(h.workspace, "alias"))
+    for (const resource of [path, "new/nested.txt", directory, "alias", "."]) {
+      await h.request({ sessionID: "s", action: "edit", resources: [resource] }, "allow")
+      expect(h.decided.at(-1)?.effect).toBe("allow")
+    }
+    mkdirSync(join(h.workspace, ".opencode"))
+    await expect(h.request({ sessionID: "s", action: "edit", resources: [".opencode"] }, "allow")).rejects.toThrow("protected path")
+    expect(h.prompts).toHaveLength(0)
+  })
+
   test("optionally lets edits share the sandbox scope, rereading the flag and paths each time", async () => {
     const allowed = tempDir("edit-allowed")
     let section: unknown = { filesystem: { allowWrite: [allowed] } }

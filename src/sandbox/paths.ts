@@ -36,8 +36,8 @@ export function protectedEdits(resources: readonly string[], workspace: string):
       const expanded = expandTilde(resource)
       const path = isAbsolute(expanded) ? expanded : `${workspace}/${expanded}`
       const spelling = normalizePathForSandbox(path, { literal: true })
-      let target = spelling
-      try { target = editTarget(path) } catch { /* The spelling may itself be protected. */ }
+      // OpenCode also uses edit permission for operations on directories.
+      const target = editTarget(path, true)
       return denies.some((matches) => matches(spelling) || matches(target))
     })
   } catch {
@@ -78,15 +78,16 @@ export function claudeUnreadable(): string[] {
   return CLAUDE_SECRETS.map((path) => join(homedir(), ".claude", path))
 }
 
-/** Resolve existing parents before appending a new file's missing suffix. */
-function editTarget(path: string): string {
+/** Resolve existing parents before appending a new target's missing suffix. */
+function editTarget(path: string, allowDirectory = false): string {
   const missing: string[] = []
   for (;;) {
     try {
       const real = realpathSync(path)
       const stat = statSync(real)
-      if (missing.length ? !stat.isDirectory() : !stat.isFile() || stat.nlink > 1) throw new Error("Not an unambiguous file target")
-      return join(real, ...missing)
+      if (stat.isDirectory() && (missing.length > 0 || allowDirectory)) return join(real, ...missing)
+      if (missing.length > 0 || !stat.isFile() || stat.nlink > 1) throw new Error("Not an unambiguous edit target")
+      return real
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
       // A dangling symlink must not be treated as a new file at its own name.

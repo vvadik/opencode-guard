@@ -95,7 +95,7 @@ export async function setupSandbox(ctx: Plugin.Context, options: SandboxOptions)
     if (event.effect === "deny") return
     if (event.action === "edit" && protectedEdits(event.resources, options.workspace)) {
       event.effect = "deny"
-      event.message = "opencode-guard: editing a protected path is denied"
+      event.message = "opencode-guard: editing a protected path or ambiguous target is denied"
       return
     }
     const key = event.source?.type === "tool" ? callKey(event.sessionID, event.source.messageID, event.source.id) : undefined
