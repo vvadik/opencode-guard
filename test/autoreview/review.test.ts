@@ -113,7 +113,7 @@ describe("instructions", () => {
     writeFileSync(join(home, ".config", "opencode", "AGENTS.md"), "global")
     writeFileSync(join(cwd, "AGENTS.md"), "app")
     writeFileSync(join(home, "AGENTS.md"), "home")
-    expect(instructions(cwd, home)).toEqual([`<file path="${join(home, ".config", "opencode", "AGENTS.md")}">\nglobal\n</file>`, `<file path="${join(cwd, "AGENTS.md")}">\napp\n</file>`])
+    expect(instructions(cwd, [], home)).toEqual([`<file path="${join(home, ".config", "opencode", "AGENTS.md")}">\nglobal\n</file>`, `<file path="${join(cwd, "AGENTS.md")}">\napp\n</file>`])
   })
 })
 

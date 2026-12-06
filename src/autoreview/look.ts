@@ -111,14 +111,21 @@ function denied(path: string, options: LookOptions): boolean {
   })
 }
 
+/** Check both spellings before returning the actual path the reviewer can open. */
+export function resolveReadablePath(requestPath: string, options: LookOptions): { path: string } | { reason: string } {
+  // Denied as written and as resolved, before saying whether it is there.
+  const full = expand(requestPath, options)
+  const path = real(full)
+  if (denied(full, options) || (path !== undefined && denied(path, options))) return { reason: "Not read: this path is kept unreadable." }
+  return path === undefined ? { reason: "Not found." } : { path }
+}
+
 /** What a lookup finds, as text for the reviewer; a reason instead when it cannot be done. */
 export function look(lookup: Lookup, options: LookOptions): string {
   if (lookup.kind === "process") return options.process?.(lookup.pid) ?? "Process ownership is unavailable."
-  // Denied as written and as resolved, before saying whether it is there.
-  const full = expand(lookup.path, options)
-  const path = real(full)
-  if (denied(full, options) || (path !== undefined && denied(path, options))) return "Not read: this path is kept unreadable."
-  if (path === undefined) return "Not found."
+  const target = resolveReadablePath(lookup.path, options)
+  if ("reason" in target) return target.reason
+  const { path } = target
   let stat
   try {
     stat = statSync(path)

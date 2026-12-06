@@ -43,7 +43,7 @@ export interface AutoReviewOptions {
   readonly workspace: string
   /** The `autoReview` section of the plugin's config, read on every request so edits apply at once. */
   readonly section: () => unknown
-  /** Paths the reviewer must not read, since what it reads goes to its model's provider; throws when unknown. */
+  /** Paths the reviewer must not read. If absent or throwing, file access is unavailable. */
   readonly unreadable?: () => readonly string[]
   /** The runtime's filesystem settings, as facts rather than additional permission. */
   readonly writeScope?: () => WriteScope
@@ -205,7 +205,11 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
       started = Date.now()
       let writeScope: WriteScope | undefined
       try { writeScope = options.writeScope?.() } catch { /* Unknown settings are reported as unavailable. */ }
-      const given = instructions(workspace)
+      let given: string[] = []
+      try {
+        const denyRead = options.unreadable?.()
+        if (denyRead !== undefined) given = instructions(workspace, denyRead)
+      } catch { /* Continue review without files when the read policy is unavailable. */ }
       stats.instructionsHash = fingerprint(given.join("\n"))
       stats.scopeHash = fingerprint(JSON.stringify(writeScope ?? null))
       const entries = transcriptEntries(messages, event.source?.id, config.answerSource, config.toolAnswers, config.messageAnswers)
@@ -227,10 +231,10 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
       const lookAt = (lookup: Parameters<typeof look>[0]) => {
         try {
           signal.throwIfAborted()
-          return look(lookup, { cwd: workspace, denyRead: options.unreadable?.() ?? [], process: (pid) => processes.inspect(pid, event.sessionID) })
-        } catch {
-          return "Not read: which paths are kept unreadable is unknown."
-        }
+          const denyRead = options.unreadable?.()
+          if (denyRead !== undefined) return look(lookup, { cwd: workspace, denyRead, process: (pid) => processes.inspect(pid, event.sessionID) })
+        } catch { /* Stop the lookup if the current policy cannot be applied. */ }
+        return "Not read: which paths are kept unreadable is unknown."
       }
       const ask = async (text: string, signal: AbortSignal) => (await (options.generate ? options.generate({ prompt: text, model: config.model }, signal) : ctx.generate.text({ prompt: text, model: config.model }, { signal }))).text
       return runReview(prompt, ask, lookAt, { signal, progress })

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { rememberPattern } from "../src/autoreview/memory.ts"
 import * as config from "../src/config.ts"
@@ -156,5 +157,66 @@ describe("the two modules wired together", () => {
     await plugin.setup(h.ctx as never)
     await h.shell("echo hi")
     expect(h.reviews[1]!.prompt).toContain('<result read="~/.claude/ide/x">\nNot read: this path is kept unreadable.\n</result>')
+  })
+
+  test("the first prompt includes only readable AGENTS.md files, in their original order", async () => {
+    const h = harness({ reply: async () => "<decision>allow</decision>" })
+    const configDir = join(h.workspace, "config")
+    const project = join(h.workspace, "project")
+    const middle = join(project, "team")
+    const workspace = join(middle, "nested")
+    const closed = join(h.workspace, "closed")
+    mkdirSync(configDir)
+    mkdirSync(workspace, { recursive: true })
+    mkdirSync(closed)
+    const global = join(configDir, "AGENTS.md")
+    const local = join(workspace, "AGENTS.md")
+    const direct = join(middle, "AGENTS.md")
+    const linked = join(closed, "fixture.txt")
+    writeFileSync(global, "fixture global instruction")
+    writeFileSync(local, "fixture local instruction")
+    writeFileSync(direct, "fixture denied instruction")
+    writeFileSync(linked, "fixture denied linked instruction")
+    symlinkSync(linked, join(project, "AGENTS.md"))
+    sandbox = { filesystem: { denyRead: [direct, closed] } }
+    const savedConfig = process.env.OPENCODE_CONFIG_DIR
+    const savedHome = process.env.HOME
+    process.env.OPENCODE_CONFIG_DIR = configDir
+    process.env.HOME = h.workspace
+    let stop: (() => void) | undefined
+    try {
+      stop = await plugin.setup({ ...h.ctx, location: { directory: workspace, project: { directory: project } } } as never)
+      await h.request({ sessionID: "s", action: "edit", resources: ["draft.txt"] })
+      expect(h.reviews).toHaveLength(1)
+      const prompt = h.reviews[0]!.prompt
+      const globalText = `<file path="${global}">\nfixture global instruction\n</file>`
+      const localText = `<file path="${local}">\nfixture local instruction\n</file>`
+      expect(prompt).toContain(globalText)
+      expect(prompt).toContain(localText)
+      expect(prompt.indexOf(globalText)).toBeLessThan(prompt.indexOf(localText))
+      expect(prompt).not.toContain("fixture denied")
+      expect(h.decided.at(-1)?.effect).toBe("allow")
+    } finally {
+      stop?.()
+      if (savedConfig === undefined) delete process.env.OPENCODE_CONFIG_DIR
+      else process.env.OPENCODE_CONFIG_DIR = savedConfig
+      if (savedHome === undefined) delete process.env.HOME
+      else process.env.HOME = savedHome
+    }
+  })
+
+  test("reviews without AGENTS.md or file lookups when the read policy is unavailable", async () => {
+    const replies = ['<read path="AGENTS.md"/>', "<decision>allow</decision>"]
+    const h = harness({ reply: async () => replies.shift()! })
+    writeFileSync(join(h.workspace, "AGENTS.md"), "fixture instruction with unknown permissions")
+    sandbox = undefined
+    const stop = await plugin.setup(h.ctx as never)
+    try {
+      await h.request({ sessionID: "s", action: "edit", resources: ["draft.txt"] })
+      expect(h.reviews).toHaveLength(2)
+      for (const { prompt } of h.reviews) expect(prompt).not.toContain("fixture instruction with unknown permissions")
+      expect(h.reviews[1]!.prompt).toContain("Not read: which paths are kept unreadable is unknown.")
+      expect(h.decided.at(-1)?.effect).toBe("allow")
+    } finally { stop() }
   })
 })

@@ -1,10 +1,10 @@
-import { readFileSync } from "node:fs"
+import { readFileSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { resolveConfigDir } from "../config.ts"
 import { boundedViolations, SANDBOX_VIOLATIONS } from "../sandbox/violations.ts"
 import { atPath, type MessageAnswerSource, type ToolAnswerSource } from "./config.ts"
-import { type Lookup, parseLookups } from "./look.ts"
+import { type Lookup, parseLookups, resolveReadablePath } from "./look.ts"
 
 /**
  * The auto review itself, a simplified Claude Code local auto-mode classifier: one
@@ -260,13 +260,15 @@ export function transcriptEntries(messages: readonly unknown[], skipCall?: strin
 }
 
 /** The AGENTS.md files OpenCode gives the agent, in its order: the global one, then one in each directory from the session's up to home. */
-export function instructions(cwd: string, explicitHome?: string): string[] {
+export function instructions(cwd: string, denyRead: readonly string[], explicitHome?: string): string[] {
   const home = explicitHome ?? homedir()
   const paths = [join(resolveConfigDir(explicitHome === undefined ? process.env : {}, home), "AGENTS.md")]
   for (let dir = cwd; dir !== home && dir !== dirname(dir); dir = dirname(dir)) paths.push(join(dir, "AGENTS.md"))
   return paths.flatMap((path) => {
     try {
-      return [`<file path="${path}">\n${readFileSync(path, "utf8")}\n</file>`]
+      const target = resolveReadablePath(path, { cwd, home, denyRead })
+      if ("reason" in target || !statSync(target.path).isFile()) return []
+      return [`<file path="${path}">\n${readFileSync(target.path, "utf8")}\n</file>`]
     } catch {
       return []
     }

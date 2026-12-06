@@ -18,7 +18,7 @@ afterEach(() => {
 /** The auto review module alone. */
 async function setup(options: Parameters<typeof harness>[0] & { section?: () => unknown; unreadable?: () => readonly string[]; t3Mode?: (sessionID: string) => T3ThreadMode | Promise<T3ThreadMode> } = {}) {
   const h = harness(options)
-  await setupAutoReview(h.ctx as never, { workspace: h.workspace, section: options.section ?? (() => SECTION), ...(options.unreadable && { unreadable: options.unreadable }), ...(options.t3Mode && { t3Mode: options.t3Mode }) })
+  await setupAutoReview(h.ctx as never, { workspace: h.workspace, section: options.section ?? (() => SECTION), unreadable: options.unreadable ?? (() => []), ...(options.t3Mode && { t3Mode: options.t3Mode }) })
   return h
 }
 
