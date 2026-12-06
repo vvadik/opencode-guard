@@ -107,7 +107,7 @@ describe("escapeInput", () => {
 
 
 describe("splitCommands", () => {
-  const split = (command: string, channel = "latest") => splitCommands(command, { shell: "/bin/zsh", cwd: process.cwd(), channel })
+  const split = (command: string) => splitCommands(command, { shell: "/bin/zsh", cwd: process.cwd() })
 
   test("gives OpenCode's own parts: each command, with its redirections and here-document body", async () => {
     expect(await split("a || b; c | d\ne")).toEqual(["a", "b", "c", "d", "e"])
@@ -120,15 +120,14 @@ describe("splitCommands", () => {
     expect(await split("cd repo && git push origin main")).toEqual(["git push origin main"])
   })
 
-  test("parses as OpenCode's channel would: tree-sitter for a release, the portable scanner for a local build", async () => {
-    expect(await split("if [ x ]; then rm -rf y; fi")).toEqual(["rm -rf y"])
-    expect(await split("if [ x ]; then rm -rf y; fi", "local")).toEqual(["[ x ]", "rm -rf y"])
+  test("includes the test and body of a conditional with the OpenCode 2.3.2 scanner", async () => {
+    expect(await split("if [ x ]; then rm -rf y; fi")).toEqual(["[ x ]", "rm -rf y"])
   })
 
   test("a command OpenCode finds no part in, or cannot parse, is the one part: leaving the sandbox always asks", async () => {
     expect(await split("cd x")).toEqual(["cd x"])
     expect(await split("export A=1")).toEqual(["export A=1"])
     expect(await split(" ; ")).toEqual([";"])
-    expect(await split("echo 'unterminated", "local")).toEqual(["echo 'unterminated"])
+    expect(await split("echo 'unterminated")).toEqual(["echo 'unterminated"])
   })
 })

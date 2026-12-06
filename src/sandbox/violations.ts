@@ -17,6 +17,23 @@ export function blocked(lines: readonly string[]): string[] {
   return [...new Set(kept)]
 }
 
+export const SANDBOX_VIOLATIONS = "opencode-guard.sandboxViolations"
+
+export function boundedViolations(lines: readonly string[]): string[] {
+  const kept: string[] = []
+  let remaining = 300 * 4
+  for (const line of lines.slice(0, 10)) {
+    const bytes = Buffer.from(line.replace(/[\r\n]/g, " "))
+    let end = Math.min(bytes.length, remaining)
+    while (end < bytes.length && end > 0 && (bytes[end]! & 0xc0) === 0x80) end--
+    if (end === 0) break
+    kept.push(bytes.subarray(0, end).toString())
+    remaining -= end + 1
+    if (remaining <= 0) break
+  }
+  return kept
+}
+
 const HINT =
   "The sandbox blocked what is listed above. If that is why the command failed and it has to run outside the sandbox, run it again with `unsandboxed: true` and an explanation; the user is asked first. If what was blocked has nothing to do with the task, tell the user instead of retrying."
 

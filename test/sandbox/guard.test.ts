@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test"
-import { mkdirSync, readFileSync, statSync } from "node:fs"
+import { chmodSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { pathToFileURL } from "node:url"
 import type { SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime"
 import { createPasses } from "../../src/sandbox/escape.ts"
-import { type GuardOptions, refuseCommand, sandboxShell, shellQuote, WRAPPER } from "../../src/sandbox/guard.ts"
+import { type GuardOptions, refuseCommand, resolveWrapper, sandboxShell, shellQuote, WRAPPER } from "../../src/sandbox/guard.ts"
 import { tempDir } from "../tmp.ts"
 
 const config = (allowWrite: string[]) =>
@@ -74,6 +75,20 @@ describe("wrap", () => {
   test("the wrapper is an executable script shipped with the plugin", () => {
     expect(statSync(WRAPPER).mode & 0o777).toBe(0o755)
     expect(readFileSync(WRAPPER, "utf8")).toContain('exec /bin/sh -c "$wrapped"')
+  })
+
+  test("resolves both package layouts and rejects a missing or non-executable wrapper", () => {
+    const root = tempDir("wrapper")
+    const meta = (file: string) => pathToFileURL(join(root, file)).href
+    const wrapper = join(root, "bin", "sandboxed-shell")
+    mkdirSync(join(root, "bin"))
+    writeFileSync(join(root, "package.json"), '{"name":"opencode-guard"}')
+    expect(() => resolveWrapper(meta("dist/index.js"))).toThrow()
+    writeFileSync(wrapper, "#!/bin/sh\n", { mode: 0o644 })
+    expect(() => resolveWrapper(meta("dist/index.js"))).toThrow()
+    chmodSync(wrapper, 0o755)
+    expect(resolveWrapper(meta("dist/index.js"))).toBe(wrapper)
+    expect(resolveWrapper(meta("src/sandbox/guard.ts"))).toBe(wrapper)
   })
 
   test("wrapper runs the wrapped command, not its arguments, and hides it from the command", async () => {

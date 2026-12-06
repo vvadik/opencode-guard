@@ -47,15 +47,26 @@ describe("sandboxConfig", () => {
     expect(filesystem.denyRead).toEqual(expect.arrayContaining([join(homedir(), ".claude", "seed-admin"), join(homedir(), ".claude", "ide")]))
   })
 
-  test("leaves the network unrestricted without allowedDomains, keeping the rest of the network section", () => {
+  test("closes the network by default and preserves local socket options", () => {
     const { network } = sandboxConfig({ network: { allowMachLookup: ["*"] } }, "/ws")
-    expect(network).not.toHaveProperty("allowedDomains")
+    expect(network.allowedDomains).toEqual([])
+    expect(network.strictAllowlist).toBe(true)
     expect(network.allowMachLookup).toEqual(["*"])
   })
 
   test("works with an empty sandbox section and rejects invalid settings", () => {
-    expect(sandboxConfig({}, "/ws").network).not.toHaveProperty("allowedDomains")
+    expect(sandboxConfig({}, "/ws").network).toMatchObject({ allowedDomains: [], strictAllowlist: true })
     expect(() => sandboxConfig({ network: { allowedDomains: ["*"] } }, "/ws")).toThrow()
+  })
+
+  test("requires explicit unrestricted networking and rejects external proxies and malformed lists", () => {
+    expect(sandboxConfig({ network: { unrestricted: true } }, "/ws").network).not.toHaveProperty("allowedDomains")
+    expect(sandboxConfig({ network: { strictAllowlist: false } }, "/ws").network.strictAllowlist).toBe(true)
+    for (const network of [
+      { unrestricted: true, allowedDomains: [] }, { unrestricted: true, deniedDomains: [] },
+      { httpProxyPort: 123 }, { unrestricted: true, socksProxyPort: 123 }, { allowedDomains: "example.com" },
+    ]) expect(() => sandboxConfig({ network }, "/ws")).toThrow()
+    expect(() => sandboxConfig(sandboxSection({ filesystem: { allowWrite: "/tmp" } }), "/ws")).toThrow("sandbox.filesystem.allowWrite")
   })
 })
 

@@ -47,6 +47,9 @@ describe("auto review module", () => {
       expect(event).toEqual({ ...edit(), effect })
     }
     expect(h.reviews).toEqual([])
+    const denied = { ...edit(), resources: [rememberPattern()], effect: "deny" }
+    await h.run("permission.evaluate", denied)
+    expect(denied.effect).toBe("deny")
   })
 
   test("lets through what the review allows, and says so above the call's output", async () => {
@@ -178,6 +181,30 @@ describe("auto review module", () => {
     expect(h.prompts[0]!.message).toBe(`Auto review: no verdict within 60 seconds`)
   })
 
+  test("deny escalation refuses undecided or broken reviews without a card", async () => {
+    const settings = { ...SECTION, escalationMode: "deny", timeoutMs: 5_000 }
+    const timeout = review.withTimeout
+    for (const [reply, reason] of [
+      [async () => "<decision>ask</decision><reason>Needs permission.</reason>", "Needs permission."],
+      [async () => "unreadable", "its answer could not be read"],
+      [async () => '<read path="x"/>', "still looking at files"],
+      [async () => { throw new Error("model down") }, "the call failed"],
+    ] as const) {
+      const h = await setup({ reply, section: () => settings })
+      await expect(h.request(edit())).rejects.toThrow(`Auto review: ${reason}`)
+      expect(h.prompts).toEqual([])
+    }
+    const invalid = await setup({ section: () => ({ ...settings, model: null }) })
+    await expect(invalid.request(edit())).rejects.toThrow("Auto review: the call failed (Invalid autoReview configuration")
+    expect(invalid.prompts).toEqual([])
+    restore.push(spyOn(review, "withTimeout").mockImplementation((run, ms) => ms === 5_000 ? Promise.resolve(undefined) : timeout(run, ms)))
+    const timed = await setup({ section: () => settings })
+    await expect(timed.request(edit())).rejects.toThrow("Auto review: no verdict within 5 seconds")
+    expect(timed.prompts).toEqual([])
+    const last = JSON.parse(readFileSync(reviewLogPath(), "utf8").trim().split("\n").at(-1)!)
+    expect(last).toMatchObject({ type: "review", outcome: "timeout", escalationMode: "deny", escalatedTo: "deny" })
+  })
+
   test("logs every review: what it reviewed, with which model, how long it took and how it ended", async () => {
     const replies = ['<list path="."/>', "<decision>ask</decision><reason>writes the desktop</reason>"]
     const h = await setup({ reply: async () => replies.shift()!, section: () => ({ ...SECTION, variant: "high" }) })
@@ -204,7 +231,7 @@ describe("auto review module", () => {
     ])
     const blocked = lines.at(-2)!
     const decisions = all.filter((line) => line.reviewID === blocked.reviewID).map((line) => ({ type: line.type, decision: line.decision }))
-    expect(blocked).toMatchObject({ schemaVersion: 2, reviewID: expect.any(String), callID: "c1", cwd: h.workspace, codeRevision: expect.any(String), opencodeVersion: "2.1.2", policyHash: expect.any(String), repairs: 0, stats: { promptTokens: expect.any(Number), omitted: 0, truncated: 0 }, lookups: [{ kind: "list", target: "." }], calls: [{ status: "completed" }, { status: "completed" }] })
+    expect(blocked).toMatchObject({ schemaVersion: 2, reviewID: expect.any(String), callID: "c1", cwd: h.workspace, codeRevision: expect.any(String), opencodeVersion: "2.3.2", escalationMode: "ask", escalatedTo: "ask", sandboxViolationsCount: 0, policyHash: expect.any(String), repairs: 0, stats: { promptTokens: expect.any(Number), omitted: 0, truncated: 0 }, lookups: [{ kind: "list", target: "." }], calls: [{ status: "completed" }, { status: "completed" }] })
     expect(decisions).toEqual([{ type: "review", decision: undefined }, { type: "permission", decision: "allow" }])
   })
 

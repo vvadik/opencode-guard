@@ -4,14 +4,15 @@ import { join } from "node:path"
 import { Schema } from "effect"
 import { setupSandbox } from "../../src/sandbox/index.ts"
 import { writableEdits } from "../../src/sandbox/paths.ts"
+import { resolvePackageRoot } from "../../src/package-root.ts"
 import { harness } from "../harness.ts"
 import { tempDir } from "../tmp.ts"
 
 /** The sandbox module alone, its section empty: Claude's defaults and the session's directory. */
-async function setup(options: Parameters<typeof harness>[0] & { denied?: (commandId: string) => readonly string[]; section?: () => unknown } = {}) {
+async function setup(options: Parameters<typeof harness>[0] & { denied?: (commandId: string) => readonly string[]; watch?: (commandId: string) => void; section?: () => unknown } = {}) {
   const h = harness(options)
   const { denied = () => [], section = () => ({}) } = options
-  const denials = { watch: () => {}, seen: denied, release: () => {} }
+  const denials = { watch: options.watch ?? (() => {}), seen: denied, release: () => {} }
   const sandbox = await setupSandbox(h.ctx as never, { workspace: h.workspace, section, denials })
   return { ...h, sandbox }
 }
@@ -42,7 +43,7 @@ describe("sandbox module", () => {
           agent: "build",
           action: "shell",
           resources: ["echo hi", "echo there"],
-          metadata: { input: { command: "echo hi && echo there", unsandboxed: true } },
+          metadata: { input: { command: "echo hi && echo there", unsandboxed: true, explanation: "Say hi; read-only." } },
           source: { type: "tool", messageID: "m", id: "c1" },
         },
         message: "Say hi; read-only.",
@@ -53,14 +54,14 @@ describe("sandbox module", () => {
     expect(result.content).toBe("hi\nthere")
     expect(h.ran).toEqual(["echo hi && echo there"])
     // The shell's own check for the same call is OpenCode's to decide.
-    expect(h.decided.at(-1)).toMatchObject({ request: { action: "shell", save: ["*"] }, effect: "allow" })
+    expect(h.decided.at(-1)).toMatchObject({ request: { action: "shell", save: ["echo *", "echo *"] }, effect: "allow" })
     expect(h.decided.at(-1)).not.toHaveProperty("message")
   })
 
   test("a call without `unsandboxed: true` asks nothing and runs sandboxed, without the two fields", async () => {
     const h = await setup()
     expect((await h.shell("echo hi", "e", { unsandboxed: false, timeout: 5 })).content).toBe("(sandboxed)")
-    expect(h.received[0]).toEqual({ command: "echo hi", timeout: 5 })
+    expect(h.received[0]).toEqual({ command: expect.stringMatching(/^# opencode-guard run .+\necho hi$/), timeout: 5 })
     expect(h.prompts).toEqual([])
   })
 
@@ -82,7 +83,19 @@ describe("sandbox module", () => {
     const h = await setup({ shellEffect: "ask" })
     expect((await h.shell("echo hi")).content).toBe("hi")
     expect(h.prompts).toHaveLength(1)
-    expect(h.prompts[0]!.request.metadata).toEqual({ input: { command: "echo hi", unsandboxed: true } })
+    expect(h.prompts[0]!.request.metadata).toEqual({ input: { command: "echo hi", unsandboxed: true, explanation: "Say hi; read-only." } })
+  })
+
+  test("the verified escape does not clear changed resources or a native deny", async () => {
+    const section = () => ({ autoAllowBashIfSandboxed: false })
+    const changed = await setup({ section, shellEffect: "ask" })
+    changed.handlers["tool.execute.before"]!.push((event) => { event.input.command = event.input.command.replace("echo hi", "echo changed") })
+    await changed.shell("echo hi")
+    expect(changed.prompts.map(({ request }) => request.resources)).toEqual([["echo hi"], ["echo changed"]])
+
+    const denied = await setup({ section, shellEffect: "deny" })
+    await expect(denied.shell("echo hi")).rejects.toThrow("Denied by a rule.")
+    expect(denied.ran).toEqual([])
   })
 
   test("a rule denying the command still denies it", async () => {
@@ -124,22 +137,49 @@ describe("sandbox module", () => {
       "(sandboxed)\n\n<sandbox_violations>\ntouch(2) deny(1) file-write-create /Users/x/a\n</sandbox_violations>\nThe sandbox blocked what is listed above. If that is why the command failed and it has to run outside the sandbox, run it again with `unsandboxed: true` and an explanation; the user is asked first. If what was blocked has nothing to do with the task, tell the user instead of retrying.",
     )
     expect(asked).toHaveLength(1)
+    expect(result.metadata).toMatchObject({ "opencode-guard.sandboxViolations": ["touch(2) deny(1) file-write-create /Users/x/a"] })
   })
 
   test("a command refused something waits a little for denials logged after it ended; another failed one does not", async () => {
     let calls = 0
     const h = await setup({ denied: () => (++calls < 3 ? [] : ["touch(2) deny(1) file-write-create /Users/x/a"]) })
-    const event = { tool: "shell", id: "c9", input: { command: "touch /Users/x/a" }, status: "completed", result: { content: "touch: /Users/x/a: Operation not permitted", metadata: { exit: 1 } } }
-    await h.run("shell.create.before", { command: "touch /Users/x/a", cwd: undefined, shell: "/bin/sh", env: {} })
+    const event = { tool: "shell", sessionID: "s", messageID: "m", id: "c9", input: { command: "touch /Users/x/a" }, status: "completed", result: { content: "touch: /Users/x/a: Operation not permitted", metadata: { exit: 1 } } }
+    await h.run("tool.execute.before", event)
+    await h.run("shell.create.before", { command: event.input.command, cwd: undefined, shell: "/bin/sh", env: {} })
     await h.run("tool.execute.after", event)
     expect(calls).toBe(3)
     expect(event.result.content).toContain("<sandbox_violations>\ntouch(2) deny(1) file-write-create /Users/x/a")
     calls = 0
-    const other = { tool: "shell", id: "c10", input: { command: "grep x y" }, status: "completed", result: { content: "", metadata: { exit: 1 } } }
-    await h.run("shell.create.before", { command: "grep x y", cwd: undefined, shell: "/bin/sh", env: {} })
+    const other = { ...event, id: "c10", input: { command: "grep x y" }, result: { content: "", metadata: { exit: 1 } } }
+    await h.run("tool.execute.before", other)
+    await h.run("shell.create.before", { command: other.input.command, cwd: undefined, shell: "/bin/sh", env: {} })
     await h.run("tool.execute.after", other)
     expect(calls).toBe(1)
     expect(other.result.content).toBe("")
+  })
+
+  test("correlates identical commands when they finish in reverse order", async () => {
+    const looked: string[] = []
+    const runIDs: string[] = []
+    const h = await setup({ watch: (id) => runIDs.push(id), denied: (commandId) => {
+      looked.push(commandId)
+      return [`touch(2) deny(1) file-write-create /${commandId}`]
+    } })
+    const call = (id: string) => ({ tool: "shell", sessionID: "s", messageID: "m", id, input: { command: "touch /outside" }, status: "completed",
+      result: { content: "", metadata: { exit: 1 } },
+    })
+    const first = call("a")
+    const second = call("b")
+    for (const event of [first, second]) {
+      await h.run("tool.execute.before", event)
+      await h.run("shell.create.before", { command: event.input.command, shell: "/bin/sh", env: {} })
+    }
+    expect(first.input.command).not.toBe(second.input.command)
+    for (const event of [second, first]) await h.run("tool.execute.after", event)
+    expect(looked).toEqual([runIDs[1]!, runIDs[0]!])
+    expect(first.result.content).toContain(runIDs[0]!)
+    expect(second.result.content).toContain(runIDs[1]!)
+    expect(new Set(looked).size).toBe(2)
   })
 
   test("leaves the output alone when the sandbox blocked nothing that matters, or the command ran unconfined", async () => {
@@ -172,22 +212,41 @@ describe("sandbox module", () => {
     expect(h.prompts).toHaveLength(3)
   })
 
+  test("protects the active global config and the loaded plugin even with an allow rule", async () => {
+    const config = tempDir("global-config")
+    const saved = process.env.OPENCODE_CONFIG_DIR
+    process.env.OPENCODE_CONFIG_DIR = config
+    try {
+      const h = await setup()
+      const resources = [
+        ...["opencode-guard.json", "opencode.json", "opencode.jsonc", "plugins/local.ts", "AGENTS.md"].map((file) => join(config, file)),
+        join(resolvePackageRoot(new URL("../../src/config.ts", import.meta.url).href), "bin/sandboxed-shell"),
+      ]
+      for (const resource of resources) await expect(h.request({ sessionID: "s", action: "edit", resources: [resource] }, "allow")).rejects.toThrow("protected path")
+      expect(h.prompts).toHaveLength(0)
+    } finally {
+      if (saved === undefined) delete process.env.OPENCODE_CONFIG_DIR
+      else process.env.OPENCODE_CONFIG_DIR = saved
+    }
+  })
+
   test("does not grant edits through denies, mixed targets, invalid settings or other permission actions", async () => {
     const allowed = tempDir("edit-allowed")
     let section: unknown = { autoAllowEditInWritablePaths: true, filesystem: { allowWrite: [allowed], denyWrite: [join(allowed, "private")] } }
     const h = await setup({ section: () => section })
     const request = { sessionID: "s", action: "edit", resources: [join(allowed, "new.txt")] }
     await expect(h.request(request, "deny")).rejects.toThrow("Denied by a rule")
-    for (const resources of [[join(allowed, "private/key")], [".opencode/plugin.ts"], [".git/hooks/pre-commit"], [request.resources[0]!, "/outside/new.txt"]]) await h.request({ ...request, resources })
+    for (const resources of [[join(allowed, "private/key")], [request.resources[0]!, "/outside/new.txt"]]) await h.request({ ...request, resources })
+    for (const resources of [[".opencode/plugin.ts"], [".git/hooks/pre-commit"]]) await expect(h.request({ ...request, resources }, "allow")).rejects.toThrow("protected path")
     await h.request({ ...request, action: "other_tool" })
-    expect(h.prompts).toHaveLength(5)
+    expect(h.prompts).toHaveLength(3)
     for (const invalid of [undefined, { autoAllowEditInWritablePaths: "true", filesystem: { allowWrite: [allowed] } }, { autoAllowEditInWritablePaths: true, filesystem: { allowWrite: [1] } }]) {
       section = invalid
       await h.request(request)
     }
-    expect(h.prompts).toHaveLength(8)
+    expect(h.prompts).toHaveLength(6)
     await h.request(request, "allow")
-    expect(h.prompts).toHaveLength(8)
+    expect(h.prompts).toHaveLength(6)
   })
 })
 

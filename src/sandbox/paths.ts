@@ -3,6 +3,8 @@ import { homedir } from "node:os"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { macGetMandatoryDenyEntries } from "@anthropic-ai/sandbox-runtime/dist/sandbox/macos-sandbox-utils.js"
 import { containsGlobChars, denyGlobRegex, expandTilde, globToRegex, isAtOrUnder, normalizePathForSandbox, removeTrailingGlobSuffix } from "@anthropic-ai/sandbox-runtime/dist/sandbox/sandbox-utils.js"
+import { resolveConfigDir, resolveConfigPath } from "../config.ts"
+import { resolvePackageRoot } from "../package-root.ts"
 
 /**
  * Paths inside a workspace that stay read-only: whoever writes them changes
@@ -12,14 +14,30 @@ import { containsGlobChars, denyGlobRegex, expandTilde, globToRegex, isAtOrUnder
  * directory, not under each session's.
  */
 export function protectedPaths(workspace: string): string[] {
+  const configDir = resolveConfigDir()
   return [
     join(workspace, ".git", "hooks"),
     join(workspace, ".git", "config"),
     join(workspace, ".opencode"),
     join(workspace, "opencode.json"),
     join(workspace, "opencode.jsonc"),
+    resolveConfigPath(),
+    ...["opencode.json", "opencode.jsonc", "plugins", "AGENTS.md"].map((name) => join(configDir, name)),
+    resolvePackageRoot(import.meta.url),
     ...claudeProtectedPaths(workspace),
   ]
+}
+
+export function protectedEdits(resources: readonly string[], workspace: string): boolean {
+  const denies = protectedPaths(workspace).map((path) => pathMatcher({ glob: false, path: normalizePathForSandbox(path, { literal: true }) }, true))
+  return resources.some((resource) => {
+    const expanded = expandTilde(resource)
+    const path = isAbsolute(expanded) ? expanded : `${workspace}/${expanded}`
+    const spelling = normalizePathForSandbox(path, { literal: true })
+    let target = spelling
+    try { target = editTarget(path) } catch { /* The spelling may itself be protected. */ }
+    return denies.some((matches) => matches(spelling) || matches(target))
+  })
 }
 
 /*

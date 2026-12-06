@@ -119,20 +119,18 @@ export async function escapeShell(input: ShellCall, options: EscapeOptions): Pro
   return { ...rest, command: options.passes.grant(command) }
 }
 
-/** How OpenCode picks its shell parser: the portable scanner for local and dev builds, tree-sitter otherwise. */
+/** Options for OpenCode's shell scanner. */
 export interface SplitOptions {
   /** The shell the command is for: PowerShell parses as PowerShell, any other shell as bash. */
   readonly shell: string
   /** The directory the command runs in; OpenCode resolves the directories `cd` names from it. */
   readonly cwd: string
-  /** OpenCode's channel, from the plugin context: `local` and `dev` builds use the portable scanner. */
-  readonly channel: string
 }
 
 /**
  * A command's parts, as OpenCode's shell tool lists them before it asks: its
  * own parser, `ShellParse.scan` from `@opencode/core`, pinned to OpenCode's
- * version. Each command in the syntax tree is a part, with its redirections
+ * version. Each scanned command is a part, with its redirections
  * and here-document body; `cd` and the like are not, and a command
  * substitution's command is one of its own. Where OpenCode would find no part
  * (only `cd` or `export`) or fail to parse, it would not ask, but leaving the
@@ -141,8 +139,7 @@ export interface SplitOptions {
 export async function splitCommands(command: string, options: SplitOptions): Promise<string[]> {
   // Loaded on first use: it brings much of OpenCode's core with it (about 60 MB).
   const [{ ShellParse }, { Effect }] = await Promise.all([import("@opencode/core/shell/parse"), import("effect")])
-  const portable = options.channel === "local" || options.channel === "dev"
-  const parsed = await Effect.runPromise(ShellParse.scan(command, options.shell, options.cwd, { portable })).catch(() => undefined)
+  const parsed = await Effect.runPromise(ShellParse.scan(command, options.shell, options.cwd)).catch(() => undefined)
   const parts = parsed?.commands.map((part) => part.resource) ?? []
   return parts.length > 0 ? parts : [command.trim()]
 }

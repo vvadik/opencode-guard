@@ -7,10 +7,18 @@ import { join } from "node:path"
  * `sandbox` and `autoReview`. It is outside every writable root, so sandboxed
  * commands cannot change them.
  */
-export const CONFIG_PATH = join(homedir(), ".config", "opencode", "opencode-guard.json")
+export function resolveConfigDir(env = process.env, home = homedir()): string {
+  return env.OPENCODE_CONFIG_DIR || (env.XDG_CONFIG_HOME ? join(env.XDG_CONFIG_HOME, "opencode") : join(home, ".config", "opencode"))
+}
+
+export function resolveConfigPath(env = process.env, home = homedir()): string {
+  return join(resolveConfigDir(env, home), "opencode-guard.json")
+}
+
+export const CONFIG_PATH = resolveConfigPath()
 
 /** The whole file; throws when it is missing or not an object, so callers fail closed. */
-export function readConfigFile(path = CONFIG_PATH): Record<string, unknown> {
+export function readConfigFile(path = resolveConfigPath()): Record<string, unknown> {
   const raw: unknown = JSON.parse(readFileSync(path, "utf8"))
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error(`${path}: expected an object`)
   return raw as Record<string, unknown>

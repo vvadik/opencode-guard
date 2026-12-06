@@ -1,6 +1,9 @@
 import { randomBytes } from "node:crypto"
+import { accessSync, constants, statSync } from "node:fs"
+import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import type { SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime"
+import { resolvePackageRoot } from "../package-root.ts"
 import type { Passes } from "./escape.ts"
 
 /**
@@ -10,7 +13,15 @@ import type { Passes } from "./escape.ts"
  * background task's title and the agent's notice show; so the command stays as
  * written and the per-command wrapping travels in the environment.
  */
-export const WRAPPER = fileURLToPath(new URL("../../bin/sandboxed-shell", import.meta.url))
+export function resolveWrapper(metaUrl = import.meta.url): string {
+  const wrapper = join(resolvePackageRoot(metaUrl), "bin", "sandboxed-shell")
+  if (!statSync(wrapper).isFile()) throw new Error(`Expected a shell wrapper file at ${wrapper}`)
+  accessSync(wrapper, constants.X_OK)
+  return wrapper
+}
+
+const moduleDirectory = dirname(fileURLToPath(import.meta.url))
+export const WRAPPER = join(moduleDirectory, moduleDirectory.endsWith("/sandbox") ? "../../bin/sandboxed-shell" : "../bin/sandboxed-shell")
 
 export function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'\\''`)}'`
@@ -43,15 +54,17 @@ export interface GuardOptions {
  * A command the user allowed outside the sandbox runs as allowed, unwrapped.
  */
 export async function sandboxShell(event: ShellEvent, options: GuardOptions): Promise<void> {
-  const allowed = options.passes.take(event.command)
-  if (allowed !== undefined) {
-    event.command = allowed
-    return
-  }
   try {
+    const allowed = options.passes.take(event.command)
+    const config = options.sandbox()
+    if (allowed !== undefined) {
+      event.command = allowed
+      return
+    }
+    const wrapper = resolveWrapper()
     const commandId = randomBytes(16).toString("base64url")
-    event.env.OPENCODE_GUARD_COMMAND = await options.wrap(event.command, event.shell, options.sandbox(), commandId)
-    event.shell = WRAPPER
+    event.env.OPENCODE_GUARD_COMMAND = await options.wrap(event.command, event.shell, config, commandId)
+    event.shell = wrapper
     options.wrapped?.(event.command, commandId)
   } catch (error) {
     delete event.env.OPENCODE_GUARD_COMMAND
