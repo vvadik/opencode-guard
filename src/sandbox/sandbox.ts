@@ -20,7 +20,7 @@ export function sandboxSection(sandbox: unknown): SandboxSection {
   return sandbox as SandboxSection
 }
 
-/** Whether a command that runs sandboxed goes ahead without asking; on unless the section turns it off, as in Claude Code. */
+/** Whether a validated sandbox configuration allows sandboxed commands without asking. */
 export function autoAllowsSandboxed(sandbox: SandboxSection): boolean {
   return sandbox.autoAllowBashIfSandboxed !== false
 }
@@ -46,6 +46,9 @@ function literalSandboxPath(path: string): string {
  * plugin there would run in later sessions and could replace the sandbox).
  */
 export function sandboxConfig(sandbox: SandboxSection, workspace: string): SandboxRuntimeConfig {
+  if (Object.hasOwn(sandbox, "autoAllowBashIfSandboxed") && typeof sandbox.autoAllowBashIfSandboxed !== "boolean") {
+    throw new Error("sandbox.autoAllowBashIfSandboxed must be a boolean")
+  }
   const keys = runtimeKeys()
   const shared = Object.fromEntries(Object.entries(sandbox).filter(([key]) => keys.has(key) && key !== "network" && key !== "filesystem"))
   for (const [name, section, lists] of [

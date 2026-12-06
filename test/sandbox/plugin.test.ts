@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { existsSync, linkSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { Schema } from "effect"
+import { readConfigFile } from "../../src/config.ts"
 import { setupSandbox } from "../../src/sandbox/index.ts"
 import { createPasses, type Passes } from "../../src/sandbox/escape.ts"
 import { shellQuote } from "../../src/sandbox/guard.ts"
@@ -68,10 +69,12 @@ describe("sandbox module", () => {
   })
 
   test("the shell's own check goes ahead where the rules would ask, unless autoAllowBashIfSandboxed is false; a rule denying it still denies", async () => {
-    const h = await setup({ shellEffect: "ask" })
-    expect((await h.shell("echo hi", "e", { unsandboxed: false })).content).toBe("(sandboxed)")
-    expect(h.prompts).toEqual([])
-    expect(h.decided.at(-1)).toMatchObject({ request: { action: "shell" }, effect: "allow" })
+    for (const section of [{}, { autoAllowBashIfSandboxed: true }]) {
+      const h = await setup({ shellEffect: "ask", section: () => section })
+      expect((await h.shell("echo hi", "e", { unsandboxed: false })).content).toBe("(sandboxed)")
+      expect(h.prompts).toEqual([])
+      expect(h.decided.at(-1)).toMatchObject({ request: { action: "shell" }, effect: "allow" })
+    }
 
     const off = await setup({ shellEffect: "ask", section: () => ({ autoAllowBashIfSandboxed: false }) })
     await off.shell("echo hi", "e", { unsandboxed: false })
@@ -79,6 +82,27 @@ describe("sandbox module", () => {
 
     const denied = await setup({ shellEffect: "deny" })
     await expect(denied.shell("echo hi", "e", { unsandboxed: false })).rejects.toThrow("Denied by a rule.")
+  })
+
+  test("an invalid autoAllowBashIfSandboxed leaves native asks in place and blocks both shell modes", async () => {
+    const config = join(tempDir("toggle-config"), "opencode-guard.json")
+    for (const value of ["false", null, 0, {}, []]) {
+      writeFileSync(config, JSON.stringify({ sandbox: { autoAllowBashIfSandboxed: value } }))
+      const h = await setup({ shellEffect: "ask", section: () => readConfigFile(config).sandbox })
+      const marker = join(h.workspace, "invalid-config-marker")
+      writeFileSync(marker, "original fixture")
+      const command = `printf changed > ${shellQuote(marker)}`
+      const request = { sessionID: "s", action: "shell", resources: [command], effect: "ask" }
+      await h.run("permission.evaluate", request)
+      expect(request.effect).toBe("ask")
+      for (const unsandboxed of [false, true]) {
+        const result = await h.shell(command, "Write the fixture marker.", { unsandboxed })
+        expect(result.metadata.exit).toBe(126)
+        expect(result.content).toContain("sandbox.autoAllowBashIfSandboxed must be a boolean")
+        expect(readFileSync(marker, "utf8")).toBe("original fixture")
+      }
+      expect(h.prompts.every(({ request }) => !request.resources.includes(command))).toBe(true)
+    }
   })
 
   test("a command let out of the sandbox is asked once, for leaving; the shell's own check does not ask again", async () => {
