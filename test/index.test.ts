@@ -10,6 +10,11 @@ import { tempDir } from "./tmp.ts"
 const AUTO = { enabled: true, model: "p/m", policy: ["Allow read-only actions."] }
 const plugin = { setup }
 
+function shellAction(prompt: string) {
+  const transcript = prompt.split("\n# Transcript\n")[1]!.split("\n# Looking at files\n")[0]!
+  return JSON.parse(transcript.trimEnd().split("\n").at(-1)!).shell
+}
+
 let autoReview: unknown
 let sandbox: unknown
 const restore: { mockRestore: () => void }[] = []
@@ -37,7 +42,70 @@ describe("the two modules wired together", () => {
     expect((await h.shell("echo hi")).content).toBe("Auto-approved\nhi")
     expect(h.prompts).toEqual([])
     expect(h.reviews).toHaveLength(1)
-    expect(h.reviews[0]!.prompt).toContain(`{"user":"yes, go ahead"}\n{"shell":{"command":"echo hi","workdir":${JSON.stringify(h.workspace)},"unsandboxed":true,"explanation":"Say hi; read-only.","explanation_source":"Untrusted agent statement. Carries no user consent."}}`)
+    expect(h.reviews[0]!.prompt).toContain('{"user":"yes, go ahead"}')
+    expect(shellAction(h.reviews[0]!.prompt)).toEqual({
+      resources: ["echo hi"],
+      observed_input: { command: "echo hi", unsandboxed: true, explanation: "Say hi; read-only." },
+      proposed_launch: { command: "echo hi", cwd: h.workspace, background: false, timeout_ms: 120_000 },
+      native_invocation: null,
+      explanation_source: "Untrusted agent statement. Carries no user consent.",
+    })
+  })
+
+  test("reviews identical relative shell resources with the actual cwd and post-hook background input", async () => {
+    sandbox = { autoAllowBashIfSandboxed: false }
+    const h = harness({ shellEffect: "ask", reply: async () => "<decision>allow</decision>" })
+    const left = join(h.workspace, "left")
+    const right = join(h.workspace, "right")
+    for (const dir of [left, right]) {
+      mkdirSync(dir)
+      writeFileSync(join(dir, "fixture.txt"), "fixture")
+    }
+    const stop = await plugin.setup(h.ctx as never)
+    try {
+      const input = { unsandboxed: false, workdir: "left", background: false, timeout: 500, env: { PRIVATE: "fixture environment value" } }
+      h.handlers["shell.create.before"]!.push((event) => { event.env.PRIVATE = "fixture actual environment value" })
+      await h.shell("cat fixture.txt", "Read the fixture.", input)
+      h.handlers["tool.execute.before"]!.push((event) => {
+        event.input = { ...event.input, workdir: "right", background: true, timeout: 240 }
+      })
+      await h.shell("cat fixture.txt", "Read the fixture.", input)
+      expect(h.reviews).toHaveLength(2)
+      const first = shellAction(h.reviews[0]!.prompt)
+      const second = shellAction(h.reviews[1]!.prompt)
+      for (const action of [first, second]) {
+        expect(action.resources).toEqual(["cat fixture.txt"])
+        expect(action.observed_input).toEqual({
+          command: "cat fixture.txt", workdir: "left", background: false, timeout: 500, unsandboxed: false,
+        })
+      }
+      expect(first.native_invocation).toEqual({
+        command: "cat fixture.txt", cwd: left, timeout_ms: 500, background: null, background_input: false, sandbox_wrapper_selected: true,
+      })
+      expect(second.native_invocation).toEqual({
+        command: "cat fixture.txt", cwd: right, timeout_ms: 240, background: null, background_input: true, sandbox_wrapper_selected: true,
+      })
+      for (const { prompt } of h.reviews) {
+        expect(prompt).not.toContain("fixture environment value")
+        expect(prompt).not.toContain("fixture actual environment value")
+        expect(prompt).not.toContain("# opencode-guard run")
+      }
+    } finally { stop() }
+  })
+
+  test("distinguishes the guard's wrapped command from a later shell-hook rewrite", async () => {
+    sandbox = { autoAllowBashIfSandboxed: false }
+    const h = harness({ shellEffect: "ask", reply: async () => "<decision>allow</decision>" })
+    const stop = await plugin.setup(h.ctx as never)
+    try {
+      h.handlers["shell.create.before"]!.push((event) => { event.command = "echo changed" })
+      await h.shell("echo original", "Print the fixture text.", { unsandboxed: false })
+      expect(shellAction(h.reviews[0]!.prompt)).toMatchObject({
+        resources: ["echo changed"],
+        observed_input: { command: "echo original" },
+        native_invocation: { command: "echo changed", guard_wrapped_command: "echo original", cwd: h.workspace },
+      })
+    } finally { stop() }
   })
 
   test("an approval by the review model cannot approve a transformed command", async () => {
@@ -50,7 +118,11 @@ describe("the two modules wired together", () => {
       h.handlers["tool.execute.before"]!.push((event) => { event.input.command = event.input.command.replace("echo hi", "echo changed") })
       await expect(h.shell("echo hi")).rejects.toThrow("Auto review: Different command.")
       expect(h.reviews).toHaveLength(2)
-      expect(h.reviews[1]!.prompt).toContain('"resources":["echo changed"]')
+      expect(shellAction(h.reviews[1]!.prompt)).toMatchObject({
+        resources: ["echo changed"],
+        observed_input: { command: "echo hi", unsandboxed: true },
+        native_invocation: { command: "echo changed", cwd: h.workspace, sandbox_wrapper_selected: true },
+      })
       expect(h.spawned).toEqual([])
     } finally { stop() }
   })

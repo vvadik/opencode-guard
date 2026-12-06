@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto"
 import type { Plugin } from "@opencode/plugin"
-import { createPasses, escapeInput, escapeShell, type Passes, type ShellCall, shellDirectory, splitCommands } from "./escape.ts"
+import type { PermissionEvaluation } from "@opencode/plugin/promise/permission"
+import { createPasses, escapeInput, escapeShell, observedShellInput, type Passes, type ShellCall, shellDirectory, type ShellReview, splitCommands } from "./escape.ts"
 import { type GuardOptions, refuseCommand, sandboxShell } from "./guard.ts"
 import { type Denials, systemDenials } from "./denials.ts"
 import { autoAllowsSandboxed, sandboxConfig, sandboxSection, wrapCommand } from "./sandbox.ts"
@@ -27,14 +28,18 @@ export interface SandboxOptions {
   readonly passes?: Passes
 }
 
-/**
- * The agent's explanation for each call asking to leave the sandbox, kept only
- * while this module's own request is out: the shell's own permission check,
- * later in the same call, carries the same call but is not this request.
- */
+/** A comment used once to link the native shell invocation to its tool call. */
 const CORRELATION = "# opencode-guard run "
 const CALL_TTL_MS = 60_000
 const DEFAULT_SHELL_TIMEOUT_MS = 120_000 // OpenCode 2.3.2 direct shell tool
+
+interface ShellRun {
+  marker?: string
+  input: ShellReview["observed_input"]
+  backgroundInput: () => boolean | null
+  invocation?: () => ShellReview["native_invocation"]
+  commandId?: string
+}
 
 /**
  * How long the end of a command that failed for lack of permission waits for
@@ -60,8 +65,9 @@ export async function setupSandbox(ctx: Plugin.Context, options: SandboxOptions)
     }
   }
   const denials = options.denials ?? systemDenials()
-  const explanations = new Map<string, string>()
-  const runs = new Map<string, { marker: string; commandId?: string }>()
+  // An escape proposal exists only during the permission request we issue.
+  const escapes = new Map<string, { explanation: string; review: ShellReview }>()
+  const runs = new Map<string, ShellRun>()
   const markers = new Map<string, string>()
   const guard: GuardOptions = {
     passes,
@@ -70,20 +76,41 @@ export async function setupSandbox(ctx: Plugin.Context, options: SandboxOptions)
     wrap: wrapCommand,
   }
 
-  await ctx.shell.hook("create.before", (event) => {
-    if (!event.command.startsWith(CORRELATION)) return sandboxShell(event, guard)
+  await ctx.shell.hook("create.before", async (event) => {
     const end = event.command.indexOf("\n")
-    if (end === -1) return sandboxShell(event, guard)
-    const marker = event.command.slice(CORRELATION.length, end)
-    const key = markers.get(marker)
-    const run = key !== undefined ? runs.get(key) : undefined
-    if (!run) return sandboxShell(event, guard)
-    markers.delete(marker)
-    event.command = event.command.slice(end + 1)
-    return sandboxShell(event, { ...guard, wrapped: (_, commandId) => {
-      denials.watch(commandId)
-      run.commandId = commandId
+    const marker = end !== -1 && event.command.startsWith(CORRELATION) ? event.command.slice(CORRELATION.length, end) : undefined
+    const key = marker === undefined ? undefined : markers.get(marker)
+    let run = key === undefined ? undefined : runs.get(key)
+    if (run && marker !== undefined) {
+      markers.delete(marker)
+      event.command = event.command.slice(end + 1)
+    }
+    const sandboxRun = run
+    let wrapped: { command: string; shell: string } | undefined
+    const escapeKey = await sandboxShell(event, { ...guard, wrapped: (command, commandId) => {
+      if (sandboxRun?.marker !== undefined) {
+        denials.watch(commandId)
+        sandboxRun.commandId = commandId
+      }
+      wrapped = { command, shell: event.shell }
     } })
+    run ??= escapeKey === undefined ? undefined : runs.get(escapeKey)
+    if (!run) return
+    const backgroundInput = run.backgroundInput
+    // OpenCode resolves cwd and scans this invocation after all shell hooks.
+    run.invocation = () => {
+      let cwd: string | null = null
+      try {
+        if (ctx.location.workspaceID === undefined) cwd = shellDirectory(options.workspace, event.cwd).path
+      } catch { /* A physical directory was not verified. */ }
+      const sandboxWrapper = wrapped?.shell === event.shell ? wrapped : undefined
+      return {
+        command: event.command, cwd, timeout_ms: Number.isFinite(event.timeout) ? event.timeout : null,
+        background: null, background_input: backgroundInput(),
+        sandbox_wrapper_selected: sandboxWrapper ? true : null,
+        ...(sandboxWrapper && sandboxWrapper.command !== event.command && { guard_wrapped_command: sandboxWrapper.command }),
+      }
+    }
   })
   // This module's own request always asks, whatever the rules say for `shell`,
   // and shows the agent's explanation above the command. OpenCode's own check
@@ -99,7 +126,7 @@ export async function setupSandbox(ctx: Plugin.Context, options: SandboxOptions)
       return
     }
     const key = event.source?.type === "tool" ? callKey(event.sessionID, event.source.messageID, event.source.id) : undefined
-    const explanation = event.action === "shell" && key !== undefined ? explanations.get(key) : undefined
+    const explanation = event.action === "shell" && key !== undefined ? escapes.get(key)?.explanation : undefined
     if (explanation !== undefined) {
       event.message = explanation
       event.effect = "ask"
@@ -119,6 +146,7 @@ export async function setupSandbox(ctx: Plugin.Context, options: SandboxOptions)
     if (event.tool !== "shell" || typeof event.input !== "object" || event.input === null) return
     const key = callKey(event.sessionID, event.messageID, event.id)
     const raw = event.input as ShellCall
+    const inputObserved = observedShellInput(raw)
     try {
       config()
     } catch (error) {
@@ -139,7 +167,11 @@ export async function setupSandbox(ctx: Plugin.Context, options: SandboxOptions)
           shell: process.env.SHELL ?? "/bin/zsh",
           cwd: directory.path,
         })
-        explanations.set(key, explanation)
+        escapes.set(key, { explanation, review: {
+          observed_input: inputObserved,
+          proposed_launch: { command, cwd: directory.path, background, timeout_ms: launch.timeout },
+          native_invocation: null,
+        } })
         try {
           await ctx.permission.assert({
             sessionID: event.sessionID,
@@ -155,18 +187,29 @@ export async function setupSandbox(ctx: Plugin.Context, options: SandboxOptions)
           return passes.grant(key, launch, resources, () =>
             event.tool === "shell" && ((event.input as ShellCall | null)?.background === true) === background)
         } finally {
-          explanations.delete(key)
+          escapes.delete(key)
         }
       },
     })
-    if (raw.unsandboxed !== true && typeof input.command === "string") {
-      const marker = randomUUID()
-      markers.set(marker, key)
-      runs.set(key, { marker })
+    if (typeof input.command === "string") {
+      const marker = raw.unsandboxed === true ? undefined : randomUUID()
+      const run: ShellRun = {
+        input: inputObserved,
+        backgroundInput: () => {
+          const background = (event.input as ShellCall | null)?.background
+          return typeof background === "boolean" ? background : null
+        },
+        ...(marker !== undefined && { marker }),
+      }
+      runs.set(key, run)
       setTimeout(() => {
-        if (markers.delete(marker)) runs.delete(key)
+        if (marker !== undefined) markers.delete(marker)
+        if (!run.invocation && runs.get(key) === run) runs.delete(key)
       }, CALL_TTL_MS).unref()
-      input.command = `${CORRELATION}${marker}\n${input.command}`
+      if (marker !== undefined) {
+        markers.set(marker, key)
+        input.command = `${CORRELATION}${marker}\n${input.command}`
+      }
     }
     event.input = input
   })
@@ -182,7 +225,7 @@ export async function setupSandbox(ctx: Plugin.Context, options: SandboxOptions)
     const run = runs.get(key)
     if (!run) return
     runs.delete(key)
-    markers.delete(run.marker)
+    if (run.marker !== undefined) markers.delete(run.marker)
     const { commandId } = run
     if (commandId === undefined) return
     try {
@@ -214,6 +257,14 @@ export async function setupSandbox(ctx: Plugin.Context, options: SandboxOptions)
     })
   })
   return {
+    shellReview(event: PermissionEvaluation): ShellReview | undefined {
+      if (event.action !== "shell" || event.source?.type !== "tool") return
+      const key = callKey(event.sessionID, event.source.messageID, event.source.id)
+      const escape = escapes.get(key)
+      if (escape) return escape.review
+      const run = runs.get(key)
+      if (run) return { observed_input: run.input, native_invocation: run.invocation?.() ?? null }
+    },
     /** The paths the sandbox keeps unreadable; throws when its settings cannot be read. */
     unreadable: (): readonly string[] => config().filesystem.denyRead,
     writeScope: () => {

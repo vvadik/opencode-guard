@@ -25,7 +25,9 @@ export async function setup(ctx: Plugin.Context, requests: Pick<AutoReviewOption
   // git root, which can be far wider (a home directory kept in git).
   const workspace = ctx.location.directory
   const sandbox = await setupSandbox(ctx, { workspace, section: () => readConfigFile().sandbox })
-  return setupAutoReview(ctx, { workspace, section: () => readConfigFile().autoReview, unreadable: sandbox.unreadable, writeScope: sandbox.writeScope, ...requests })
+  return setupAutoReview(ctx, { workspace, section: () => readConfigFile().autoReview,
+    unreadable: sandbox.unreadable, writeScope: sandbox.writeScope, shellReview: sandbox.shellReview, ...requests,
+  })
 }
 
 // The Promise API ignores request options in OpenCode 2.1–2.2. Run generation

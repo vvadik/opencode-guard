@@ -140,13 +140,13 @@ export function createPasses(ttl = PASS_TTL_MS, now = Date.now) {
       const { launch } = pass
       if (!live(pass) || body !== launch.command || timeout !== launch.timeout ||
         !pass.inputMatches() || !sameDirectory(workspace, cwd, launch.directory)) {
-        return { command: body, matched: false as const }
+        return { key: pass.key, command: body, matched: false as const }
       }
       const ref = new WeakRef(pass)
       calls.set(pass.key, ref)
       cleanup.register(pass, { key: pass.key, ref })
       return {
-        command: body, matched: true as const, launch,
+        key: pass.key, command: body, matched: true as const, launch,
         confirm(checkNative?: () => boolean) {
           if (!live(pass)) return
           if (checkNative) pass.checkNative = checkNative
@@ -181,9 +181,39 @@ export type Passes = ReturnType<typeof createPasses>
 export interface ShellCall {
   readonly command?: unknown
   readonly workdir?: unknown
+  readonly background?: unknown
+  readonly timeout?: unknown
   readonly unsandboxed?: unknown
   readonly explanation?: unknown
   readonly [key: string]: unknown
+}
+
+/** Only the shell tool's known fields may be included in a review. */
+export function observedShellInput(input: unknown) {
+  if (typeof input !== "object" || input === null) return null
+  const { command, workdir, background, timeout, unsandboxed, explanation } = input as ShellCall
+  return {
+    ...(typeof command === "string" && { command }),
+    ...(typeof workdir === "string" && { workdir }),
+    ...(typeof background === "boolean" && { background }),
+    ...(typeof timeout === "number" && Number.isFinite(timeout) && { timeout }),
+    ...(typeof unsandboxed === "boolean" && { unsandboxed }),
+    ...(unsandboxed === true && typeof explanation === "string" && { explanation }),
+  }
+}
+
+export interface ShellReview {
+  readonly observed_input: ReturnType<typeof observedShellInput>
+  readonly proposed_launch?: { command: string; cwd: string; background: boolean; timeout_ms: number }
+  readonly native_invocation: {
+    readonly command: string
+    readonly cwd: string | null
+    readonly timeout_ms: number | null
+    readonly background: null
+    readonly background_input: boolean | null
+    readonly sandbox_wrapper_selected: true | null
+    readonly guard_wrapped_command?: string
+  } | null
 }
 
 export interface EscapeOptions {

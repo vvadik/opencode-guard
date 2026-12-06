@@ -129,6 +129,8 @@ The log is `$XDG_STATE_HOME/opencode-guard/reviews.jsonl` (default `~/.local/sta
 
 With `sandbox.autoAllowBashIfSandboxed: false`, normal shell calls follow OpenCode's permission rules. An approved escape skips a repeated shell prompt only when the call identity, resources and approved launch match. Explicit denials and `external_directory` decisions still apply. A blanket `* → allow` grants access if the plugin fails to load, which `doctor` reports.
 
+Shell reviews include the permission resources and the observed tool input. When the native check can be linked to the shell hook, the reviewer also sees the command, resolved working directory and timeout at that check. OpenCode 2.3.2 does not expose the actual background flag on the shell hook, so the available tool argument is reported separately. Escape reviews describe a proposed launch before native preparation. Fields without an observation remain unknown. The shell environment is excluded. Relative reviewer lookups still start in the session directory, so look up a shell target using its reported working directory.
+
 ## Tests
 
 `bun test` runs the unit tests; the ones that run the real sandbox are skipped inside another Seatbelt sandbox, since Seatbelt cannot nest. End-to-end checks need an `opencode serve` started outside any other sandbox for the same reason.

@@ -78,10 +78,14 @@ async function escapeInvocation(command: string, cwd: string, shell: string, wra
  * The wrapper launches an approved command outside Seatbelt with the selected
  * shell once the approved launch parameters pass verification.
  */
-export async function sandboxShell(event: ShellEvent, options: GuardOptions): Promise<void> {
+export async function sandboxShell(event: ShellEvent, options: GuardOptions): Promise<string | undefined> {
+  let escapeKey: string | undefined
   try {
     const pass = options.passes.take(event.command, event.cwd, event.timeout, options.workspace)
-    if (pass) event.command = pass.command
+    if (pass) {
+      event.command = pass.command
+      escapeKey = pass.key
+    }
     const config = options.sandbox()
     const wrapper = resolveWrapper()
     if (pass?.matched) {
@@ -145,14 +149,16 @@ export async function sandboxShell(event: ShellEvent, options: GuardOptions): Pr
         },
       })
       pass.confirm(asksNative ? () => timeoutRead && !foregroundNormalized && matches() : undefined)
-      return
+      return escapeKey
     }
     const commandId = randomBytes(16).toString("base64url")
-    event.env.OPENCODE_GUARD_COMMAND = await options.wrap(event.command, event.shell, config, commandId)
+    const command = event.command
+    event.env.OPENCODE_GUARD_COMMAND = await options.wrap(command, event.shell, config, commandId)
     event.shell = wrapper
-    options.wrapped?.(event.command, commandId)
+    options.wrapped?.(command, commandId)
   } catch (error) {
     delete event.env.OPENCODE_GUARD_COMMAND
     event.command = refuseCommand(`could not sandbox the command, so it was not run (${(error as Error).message})`)
   }
+  return escapeKey
 }

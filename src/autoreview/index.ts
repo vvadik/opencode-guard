@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto"
 import type { Plugin } from "@opencode/plugin"
+import type { PermissionEvaluation } from "@opencode/plugin/promise/permission"
+import type { ShellReview } from "../sandbox/escape.ts"
 import { atPath, type AutoReviewConfig, type ModelRef, loadAutoReview, readEscalationMode } from "./config.ts"
 import { words } from "./i18n.ts"
 import { fingerprint, logReview, reviewRevision } from "./log.ts"
@@ -48,6 +50,7 @@ export interface AutoReviewOptions {
   readonly unreadable?: () => readonly string[]
   /** The runtime's filesystem settings, as facts rather than additional permission. */
   readonly writeScope?: () => WriteScope
+  readonly shellReview?: (event: PermissionEvaluation) => ShellReview | undefined
   /** Effect-backed generation, since OpenCode's Promise adapter ignores request cancellation. */
   readonly generate?: (input: { prompt: string; model: ModelRef }, signal: AbortSignal) => Promise<{ text: string }>
   readonly context?: (sessionID: string, signal: AbortSignal) => Promise<readonly unknown[]>
@@ -185,8 +188,9 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
 
   /** How the review ended; a failure or a timeout is an outcome too, never an error. */
   async function review(
-    event: { readonly sessionID: string; readonly action: string; readonly resources: readonly string[]; readonly metadata?: Record<string, unknown>; readonly source?: { readonly id: string } },
+    event: { readonly sessionID: string; readonly source?: { readonly id: string } },
     config: AutoReviewConfig,
+    action: string,
   ) {
     const progress = reviewProgress()
     const stats = { phase: "context", contextMs: 0, prepareMs: 0, promptTokens: 0, omitted: 0, truncated: 0, instructionsHash: "", scopeHash: "" }
@@ -220,7 +224,7 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
         cwd: workspace,
         instructions: given,
         transcript: renderTranscript(entries, stats),
-        action: actionLine({ action: event.action, resources: event.resources, ...(event.metadata && { metadata: event.metadata }) }),
+        action,
         ...(writeScope && { writeScope }),
         processes: processes.forSession(event.sessionID),
         permissions,
@@ -290,8 +294,9 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
     const unsandboxed = atPath(event.metadata, "input.unsandboxed")
     const reviewFields = { ...base, type: "review", escalationMode, ...(typeof unsandboxed === "boolean" && { unsandboxed }) }
     const timeoutMs = config instanceof Error ? REVIEW_TIMEOUT_MS : config.timeoutMs
+    const action = actionLine(event, options.shellReview?.(event))
     if (!(config instanceof Error)) {
-      const done = await review(event, config)
+      const done = await review(event, config, action)
       outcome = done.outcome
       logReview({
         ...reviewFields,
@@ -342,7 +347,7 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
     const prompt: StandIn = {
       message,
       sessionID: event.sessionID, action: event.action, resources: [...event.resources], shown,
-      details: actionLine(event), receipt,
+      details: action, receipt,
     }
     standIns.set(stand, prompt)
     const prompted = Date.now()

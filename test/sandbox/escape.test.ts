@@ -44,7 +44,7 @@ describe("passes", () => {
   test("a later rewrite consumes the token without arming the escape or the native shortcut", () => {
     const passes = createPasses()
     const command = grant(passes, "rewrite", 'cd a && ls -l "b c"')
-    expect(take(passes, command.replace("&& ls", "&& rtk ls"))).toEqual({ command: 'cd a && rtk ls -l "b c"', matched: false })
+    expect(take(passes, command.replace("&& ls", "&& rtk ls"))).toEqual({ key: "rewrite", command: 'cd a && rtk ls -l "b c"', matched: false })
     expect(take(passes, command)).toBeUndefined()
     expect(passes.nativeCheck("rewrite", ['cd a && ls -l "b c"'], true)).toBe(false)
     passes.revoke("rewrite")

@@ -189,7 +189,11 @@ describe("renderTranscript", () => {
 
 describe("actionLine", () => {
   test("the call's own input when the request carries it; a file change as its files and patch; anything else as its resources and details", () => {
-    expect(actionLine({ action: "shell", resources: ["ps"], metadata: { input: { command: "ps", unsandboxed: true } } })).toBe('{"shell":{"command":"ps","unsandboxed":true}}')
+    expect(JSON.parse(actionLine({ action: "shell", resources: ["ps"], metadata: {
+      input: { command: "ps", unsandboxed: true, env: { TOKEN: "fixture" } }, env: { TOKEN: "fixture" },
+    } }))).toEqual({ shell: {
+      resources: ["ps"], observed_input: { command: "ps", unsandboxed: true }, native_invocation: null,
+    } })
     expect(actionLine({ action: "github_create_issue", resources: ["*"], metadata: { input: { title: "t" } } })).toBe('{"github_create_issue":{"title":"t"}}')
     const files = [
       { file: "/a", patch: "+a", status: "modified" },
