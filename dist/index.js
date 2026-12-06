@@ -400,9 +400,13 @@ import { dirname as dirname4, join as join6 } from "path";
 // src/config.ts
 import { readFileSync as readFileSync3 } from "fs";
 import { homedir as homedir5 } from "os";
-import { join as join5 } from "path";
+import { join as join5, resolve as resolve2 } from "path";
 function resolveConfigDir(env = process.env, home = homedir5()) {
-  return env.OPENCODE_CONFIG_DIR || (env.XDG_CONFIG_HOME ? join5(env.XDG_CONFIG_HOME, "opencode") : join5(home, ".config", "opencode"));
+  const override = env.OPENCODE_CONFIG_DIR?.trim();
+  if (override)
+    return resolve2(override);
+  const xdg = env.XDG_CONFIG_HOME?.trim();
+  return xdg ? resolve2(xdg, "opencode") : join5(home, ".config", "opencode");
 }
 function resolveConfigPath(env = process.env, home = homedir5()) {
   return join5(resolveConfigDir(env, home), "opencode-guard.json");
@@ -1232,7 +1236,7 @@ function modelRef(model) {
 
 // src/sandbox/index.ts
 import { randomUUID as randomUUID3 } from "crypto";
-import { resolve as resolve3 } from "path";
+import { resolve as resolve4 } from "path";
 
 // src/sandbox/escape.ts
 import { randomUUID as randomUUID2 } from "crypto";
@@ -1422,7 +1426,7 @@ import { SandboxManager, SandboxRuntimeConfigSchema } from "@anthropic-ai/sandbo
 // src/sandbox/paths.ts
 import { lstatSync, realpathSync as realpathSync2, statSync as statSync3 } from "fs";
 import { homedir as homedir7 } from "os";
-import { basename as basename2, dirname as dirname6, isAbsolute as isAbsolute2, join as join8, resolve as resolve2 } from "path";
+import { basename as basename2, dirname as dirname6, isAbsolute as isAbsolute2, join as join8, resolve as resolve3 } from "path";
 import { macGetMandatoryDenyEntries } from "@anthropic-ai/sandbox-runtime/dist/sandbox/macos-sandbox-utils.js";
 import { containsGlobChars, denyGlobRegex, expandTilde, globToRegex, isAtOrUnder, normalizePathForSandbox, removeTrailingGlobSuffix } from "@anthropic-ai/sandbox-runtime/dist/sandbox/sandbox-utils.js";
 function protectedPaths(workspace) {
@@ -1440,17 +1444,23 @@ function protectedPaths(workspace) {
   ];
 }
 function protectedEdits(resources, workspace) {
-  const denies = protectedPaths(workspace).map((path) => pathMatcher({ glob: false, path: normalizePathForSandbox(path, { literal: true }) }, true));
-  return resources.some((resource) => {
-    const expanded = expandTilde(resource);
-    const path = isAbsolute2(expanded) ? expanded : `${workspace}/${expanded}`;
-    const spelling = normalizePathForSandbox(path, { literal: true });
-    let target = spelling;
-    try {
-      target = editTarget(path);
-    } catch {}
-    return denies.some((matches) => matches(spelling) || matches(target));
-  });
+  try {
+    const denies = protectedPaths(workspace).map((path) => pathMatcher({ glob: false, path: normalizePathForSandbox(path, { literal: true }) }, true));
+    return resources.some((resource) => {
+      if (typeof resource !== "string" || resource.length === 0 || resource.includes("\x00"))
+        return true;
+      const expanded = expandTilde(resource);
+      const path = isAbsolute2(expanded) ? expanded : `${workspace}/${expanded}`;
+      const spelling = normalizePathForSandbox(path, { literal: true });
+      let target = spelling;
+      try {
+        target = editTarget(path);
+      } catch {}
+      return denies.some((matches) => matches(spelling) || matches(target));
+    });
+  } catch {
+    return true;
+  }
 }
 var CLAUDE_CONFIG = [
   ".claude/skills",
@@ -1489,7 +1499,7 @@ var CLAUDE_SECRETS = ["seed-admin", "bridge-spawn", "ide"];
 function claudeProtectedPaths(workspace) {
   const home = homedir7();
   const levels = [];
-  for (let dir = resolve2(workspace);; dir = dirname6(dir)) {
+  for (let dir = resolve3(workspace);; dir = dirname6(dir)) {
     levels.push(dir);
     if (dir === home || dirname6(dir) === dir)
       break;
@@ -1670,6 +1680,8 @@ async function setupSandbox(ctx, options) {
       return sandboxShell(event, guard);
     const end = event.command.indexOf(`
 `);
+    if (end === -1)
+      return sandboxShell(event, guard);
     const marker = event.command.slice(CORRELATION.length, end);
     const key = markers.get(marker);
     const run = key !== undefined ? runs.get(key) : undefined;
@@ -1728,7 +1740,7 @@ async function setupSandbox(ctx, options) {
       authorize: async (command, workdir, explanation) => {
         const resources = await splitCommands(command, {
           shell: process.env.SHELL ?? "/bin/sh",
-          cwd: resolve3(options.workspace, workdir ?? ".")
+          cwd: resolve4(options.workspace, workdir ?? ".")
         });
         explanations.set(key, explanation);
         try {

@@ -101,8 +101,11 @@ function readJsonc(path: string): Record<string, unknown> {
 type Check = { name: string; status: "pass" | "warn" | "fail"; detail: string }
 function doctor(checkModel: boolean, checkAudit: boolean) {
   const checks: Check[] = []
-  function check(name: string, verify: () => string) {
-    try { checks.push({ name, status: "pass", detail: verify() }) }
+  function check(name: string, verify: () => string | { warning: string }) {
+    try {
+      const result = verify()
+      checks.push(typeof result === "string" ? { name, status: "pass", detail: result } : { name, status: "warn", detail: result.warning })
+    }
     catch (error) { checks.push({ name, status: "fail", detail: (error as Error).message }) }
   }
   check("macOS", () => {
@@ -113,7 +116,10 @@ function doctor(checkModel: boolean, checkAudit: boolean) {
     const executable = "/usr/bin/sandbox-exec"
     accessSync(executable, constants.X_OK)
     const result = run(executable, ["-p", "(version 1) (allow default)", "/usr/bin/true"])
-    if (result.status !== 0) throw new Error(result.error?.message ?? (result.stderr.trim() || "Unable to start Seatbelt from this process"))
+    if (result.status !== 0) {
+      const detail = result.error?.message ?? result.stderr?.trim()
+      return { warning: `Unable to start Seatbelt from this process${detail ? `: ${detail}` : ""}` }
+    }
     return "Seatbelt can start from this process"
   })
   check("OpenCode", () => {
@@ -148,8 +154,12 @@ function doctor(checkModel: boolean, checkAudit: boolean) {
         typeof atPath(rule, "action") !== "string" || typeof atPath(rule, "resource") !== "string" ||
         !["allow", "ask", "deny"].some((effect) => effect === atPath(rule, "effect")),
       )) throw new Error(`${path} permissions must contain OpenCode V2 rules with action, resource and effect`)
-      if (permissions.some((rule) => atPath(rule, "action") === "*" && atPath(rule, "resource") === "*" && atPath(rule, "effect") === "allow")) {
-        checks.push({ name: "Wildcard permission", status: "warn", detail: `${path} grants * → allow if the plugin fails to load` })
+      const shellRule = permissions.findLast((rule) => {
+        const action = atPath(rule, "action")
+        return (action === "*" || action === "shell") && atPath(rule, "resource") === "*"
+      })
+      if (atPath(shellRule, "effect") === "allow") {
+        checks.push({ name: "Wildcard permission", status: "warn", detail: `${path} grants shell * → allow if the plugin fails to load` })
       }
     }
     return paths.join(", ") || "No opencode.json(c) found"

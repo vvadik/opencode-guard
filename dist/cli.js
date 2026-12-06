@@ -3,7 +3,7 @@
 // src/cli.ts
 import { spawnSync } from "node:child_process";
 import { accessSync as accessSync2, constants as constants2, existsSync, mkdirSync, readFileSync as readFileSync3, writeFileSync } from "node:fs";
-import { basename as basename2, dirname as dirname4, join as join5, resolve as resolve2 } from "node:path";
+import { basename as basename2, dirname as dirname4, join as join5, resolve as resolve3 } from "node:path";
 import { parseArgs } from "node:util";
 
 // src/autoreview/config.ts
@@ -74,9 +74,13 @@ function loadAutoReview(autoReview) {
 // src/config.ts
 import { readFileSync } from "node:fs";
 import { homedir as homedir2 } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 function resolveConfigDir(env = process.env, home = homedir2()) {
-  return env.OPENCODE_CONFIG_DIR || (env.XDG_CONFIG_HOME ? join(env.XDG_CONFIG_HOME, "opencode") : join(home, ".config", "opencode"));
+  const override = env.OPENCODE_CONFIG_DIR?.trim();
+  if (override)
+    return resolve(override);
+  const xdg = env.XDG_CONFIG_HOME?.trim();
+  return xdg ? resolve(xdg, "opencode") : join(home, ".config", "opencode");
 }
 function resolveConfigPath(env = process.env, home = homedir2()) {
   return join(resolveConfigDir(env, home), "opencode-guard.json");
@@ -123,7 +127,7 @@ import { SandboxManager, SandboxRuntimeConfigSchema } from "@anthropic-ai/sandbo
 
 // src/sandbox/paths.ts
 import { homedir as homedir3 } from "node:os";
-import { basename, dirname as dirname3, isAbsolute, join as join4, resolve } from "node:path";
+import { basename, dirname as dirname3, isAbsolute, join as join4, resolve as resolve2 } from "node:path";
 import { macGetMandatoryDenyEntries } from "@anthropic-ai/sandbox-runtime/dist/sandbox/macos-sandbox-utils.js";
 import { containsGlobChars, denyGlobRegex, expandTilde, globToRegex, isAtOrUnder, normalizePathForSandbox, removeTrailingGlobSuffix } from "@anthropic-ai/sandbox-runtime/dist/sandbox/sandbox-utils.js";
 function protectedPaths(workspace) {
@@ -177,7 +181,7 @@ var CLAUDE_SECRETS = ["seed-admin", "bridge-spawn", "ide"];
 function claudeProtectedPaths(workspace) {
   const home = homedir3();
   const levels = [];
-  for (let dir = resolve(workspace);; dir = dirname3(dir)) {
+  for (let dir = resolve2(workspace);; dir = dirname3(dir)) {
     levels.push(dir);
     if (dir === home || dirname3(dir) === dir)
       break;
@@ -335,7 +339,8 @@ function doctor(checkModel, checkAudit) {
   const checks = [];
   function check(name, verify) {
     try {
-      checks.push({ name, status: "pass", detail: verify() });
+      const result = verify();
+      checks.push(typeof result === "string" ? { name, status: "pass", detail: result } : { name, status: "warn", detail: result.warning });
     } catch (error) {
       checks.push({ name, status: "fail", detail: error.message });
     }
@@ -349,8 +354,10 @@ function doctor(checkModel, checkAudit) {
     const executable = "/usr/bin/sandbox-exec";
     accessSync2(executable, constants2.X_OK);
     const result = run(executable, ["-p", "(version 1) (allow default)", "/usr/bin/true"]);
-    if (result.status !== 0)
-      throw new Error(result.error?.message ?? (result.stderr.trim() || "Unable to start Seatbelt from this process"));
+    if (result.status !== 0) {
+      const detail = result.error?.message ?? result.stderr?.trim();
+      return { warning: `Unable to start Seatbelt from this process${detail ? `: ${detail}` : ""}` };
+    }
     return "Seatbelt can start from this process";
   });
   check("OpenCode", () => {
@@ -380,7 +387,7 @@ function doctor(checkModel, checkAudit) {
     return path;
   });
   check("Shell wrapper", () => resolveWrapper(import.meta.url));
-  const paths = [...new Set([resolveConfigDir(), process.cwd()].flatMap((dir) => ["opencode.json", "opencode.jsonc"].map((name) => resolve2(dir, name))))].filter(existsSync);
+  const paths = [...new Set([resolveConfigDir(), process.cwd()].flatMap((dir) => ["opencode.json", "opencode.jsonc"].map((name) => resolve3(dir, name))))].filter(existsSync);
   check("OpenCode permissions", () => {
     for (const path of paths) {
       const { permissions } = readJsonc(path);
@@ -388,8 +395,12 @@ function doctor(checkModel, checkAudit) {
         continue;
       if (!Array.isArray(permissions) || permissions.some((rule) => typeof atPath(rule, "action") !== "string" || typeof atPath(rule, "resource") !== "string" || !["allow", "ask", "deny"].some((effect) => effect === atPath(rule, "effect"))))
         throw new Error(`${path} permissions must contain OpenCode V2 rules with action, resource and effect`);
-      if (permissions.some((rule) => atPath(rule, "action") === "*" && atPath(rule, "resource") === "*" && atPath(rule, "effect") === "allow")) {
-        checks.push({ name: "Wildcard permission", status: "warn", detail: `${path} grants * → allow if the plugin fails to load` });
+      const shellRule = permissions.findLast((rule) => {
+        const action = atPath(rule, "action");
+        return (action === "*" || action === "shell") && atPath(rule, "resource") === "*";
+      });
+      if (atPath(shellRule, "effect") === "allow") {
+        checks.push({ name: "Wildcard permission", status: "warn", detail: `${path} grants shell * → allow if the plugin fails to load` });
       }
     }
     return paths.join(", ") || "No opencode.json(c) found";
@@ -431,7 +442,7 @@ function main() {
         throw new Error("Choose either --cwd or --self");
       if (!isLevel(values.level))
         throw new Error("--level must be low, moderate, high or critical");
-      const result = audit(values.self ? selfAuditDirectory() : resolve2(values.cwd ?? process.cwd()), values.level, values.prod ?? false);
+      const result = audit(values.self ? selfAuditDirectory() : resolve3(values.cwd ?? process.cwd()), values.level, values.prod ?? false);
       console.log(values.json ? JSON.stringify(result) : auditLines(result).join(`
 `));
       return result.status === "passed" ? 0 : result.status === "vulnerable" ? 1 : 2;

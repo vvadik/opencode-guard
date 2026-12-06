@@ -29,15 +29,21 @@ export function protectedPaths(workspace: string): string[] {
 }
 
 export function protectedEdits(resources: readonly string[], workspace: string): boolean {
-  const denies = protectedPaths(workspace).map((path) => pathMatcher({ glob: false, path: normalizePathForSandbox(path, { literal: true }) }, true))
-  return resources.some((resource) => {
-    const expanded = expandTilde(resource)
-    const path = isAbsolute(expanded) ? expanded : `${workspace}/${expanded}`
-    const spelling = normalizePathForSandbox(path, { literal: true })
-    let target = spelling
-    try { target = editTarget(path) } catch { /* The spelling may itself be protected. */ }
-    return denies.some((matches) => matches(spelling) || matches(target))
-  })
+  try {
+    const denies = protectedPaths(workspace).map((path) => pathMatcher({ glob: false, path: normalizePathForSandbox(path, { literal: true }) }, true))
+    return resources.some((resource) => {
+      if (typeof resource !== "string" || resource.length === 0 || resource.includes("\0")) return true
+      const expanded = expandTilde(resource)
+      const path = isAbsolute(expanded) ? expanded : `${workspace}/${expanded}`
+      const spelling = normalizePathForSandbox(path, { literal: true })
+      let target = spelling
+      try { target = editTarget(path) } catch { /* The spelling may itself be protected. */ }
+      return denies.some((matches) => matches(spelling) || matches(target))
+    })
+  } catch {
+    // Do not authorize an edit when checking the protected paths failed.
+    return true
+  }
 }
 
 /*

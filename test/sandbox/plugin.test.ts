@@ -182,6 +182,21 @@ describe("sandbox module", () => {
     expect(new Set(looked).size).toBe(2)
   })
 
+  test("an incomplete correlation line leaves the matching call available", async () => {
+    const watched: string[] = []
+    const h = await setup({ watch: (id) => watched.push(id) })
+    const call = { tool: "shell", sessionID: "s", messageID: "m", id: "c1", input: { command: "echo hi" } }
+    await h.run("tool.execute.before", call)
+    const line = call.input.command.split("\n")[0]!
+    const incomplete = { command: `${line}x`, shell: "/bin/sh", env: {} }
+    await h.run("shell.create.before", incomplete)
+    expect(incomplete.command).toBe(`${line}x`)
+    expect(watched).toHaveLength(0)
+    await h.run("shell.create.before", { command: call.input.command, shell: "/bin/sh", env: {} })
+    expect(watched).toHaveLength(1)
+    await h.run("tool.execute.after", { ...call, status: "error" })
+  })
+
   test("leaves the output alone when the sandbox blocked nothing that matters, or the command ran unconfined", async () => {
     const h = await setup({ denied: () => ["sh(1) deny(1) sysctl-read kern.iossupportversion", "curl(1) deny(1) system-info vfs.disk-space"] })
     expect((await h.shell("echo hi", "e", { unsandboxed: false })).content).toBe("(sandboxed)")
@@ -191,6 +206,20 @@ describe("sandbox module", () => {
   test("tells which paths it keeps unreadable", async () => {
     const h = await setup()
     expect(h.sandbox.unreadable()).toContain(`${process.env.HOME}/.claude/ide`)
+  })
+
+  test("denies malformed edit resources and failed protection checks without throwing from the hook", async () => {
+    const h = await setup()
+    for (const resource of ["", "name\0suffix", 1 as never]) {
+      const request = { sessionID: "s", action: "edit", resources: [resource], effect: "allow" }
+      await h.run("permission.evaluate", request)
+      expect(request.effect).toBe("deny")
+    }
+    const broken = harness()
+    await setupSandbox(broken.ctx as never, { workspace: undefined as never, section: () => ({}) })
+    const request = { sessionID: "s", action: "edit", resources: ["src/new.ts"], effect: "allow" }
+    await broken.run("permission.evaluate", request)
+    expect(request.effect).toBe("deny")
   })
 
   test("optionally lets edits share the sandbox scope, rereading the flag and paths each time", async () => {

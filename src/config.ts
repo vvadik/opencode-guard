@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 
 /**
  * The plugin's settings, next to OpenCode's own: one section for each module,
@@ -8,7 +8,10 @@ import { join } from "node:path"
  * commands cannot change them.
  */
 export function resolveConfigDir(env = process.env, home = homedir()): string {
-  return env.OPENCODE_CONFIG_DIR || (env.XDG_CONFIG_HOME ? join(env.XDG_CONFIG_HOME, "opencode") : join(home, ".config", "opencode"))
+  const override = env.OPENCODE_CONFIG_DIR?.trim()
+  if (override) return resolve(override)
+  const xdg = env.XDG_CONFIG_HOME?.trim()
+  return xdg ? resolve(xdg, "opencode") : join(home, ".config", "opencode")
 }
 
 export function resolveConfigPath(env = process.env, home = homedir()): string {

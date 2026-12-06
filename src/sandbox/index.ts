@@ -72,6 +72,7 @@ export async function setupSandbox(ctx: Plugin.Context, options: SandboxOptions)
   await ctx.shell.hook("create.before", (event) => {
     if (!event.command.startsWith(CORRELATION)) return sandboxShell(event, guard)
     const end = event.command.indexOf("\n")
+    if (end === -1) return sandboxShell(event, guard)
     const marker = event.command.slice(CORRELATION.length, end)
     const key = markers.get(marker)
     const run = key !== undefined ? runs.get(key) : undefined

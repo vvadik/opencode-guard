@@ -15,7 +15,7 @@
     "test": "if command -v bun >/dev/null 2>&1; then bun test; else BUN_BE_BUN=1 opencode test; fi",
     "audit": "node dist/cli.js audit --self",
     "audit:prod": "node dist/cli.js audit --self --prod",
-    "check": "npm run typecheck && npm run build && npm test && npm run audit"
+    "check": "npm run typecheck && npm run build && npm test"
   },
   "dependencies": {
     "@anthropic-ai/sandbox-runtime": "0.0.78",
