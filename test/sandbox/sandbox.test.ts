@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { join, relative } from "node:path"
+import { dirname, join, relative } from "node:path"
 import { look } from "../../src/autoreview/look.ts"
 import { systemDenials } from "../../src/sandbox/denials.ts"
 import { shellQuote } from "../../src/sandbox/guard.ts"
@@ -220,6 +220,46 @@ describe.skipIf(nested)("wrapCommand (real sandbox)", () => {
     expect(existsSync(outside)).toBe(false)
     expect(readFileSync(deniedByGlob, "utf8")).toBe("before")
     expect(proc.stderr.toString()).toMatch(/operation not permitted/i)
+  })
+
+  test("keeps global plugin directories and parent config sources read-only under an explicit write root", async () => {
+    const root = tempDir("sandbox-config-sources")
+    const configDir = join(root, "config")
+    const project = join(root, "project")
+    const parent = join(project, "src")
+    const workspace = join(parent, "nested")
+    const paths = [
+      join(configDir, "plugin", "local.ts"),
+      join(configDir, "plugins", "local.ts"),
+      join(parent, "opencode.json"),
+      join(project, "opencode.jsonc"),
+      join(parent, ".opencode", "plugin", "local.ts"),
+      join(project, ".opencode", "plugins", "local.ts"),
+    ]
+    mkdirSync(workspace, { recursive: true })
+    for (const path of paths) {
+      mkdirSync(dirname(path), { recursive: true })
+      writeFileSync(path, "fixture")
+    }
+    const saved = process.env.OPENCODE_CONFIG_DIR
+    process.env.OPENCODE_CONFIG_DIR = configDir
+    try {
+      expect(sandboxConfig({}, workspace).filesystem.allowWrite).toEqual([workspace])
+      const config = sandboxConfig({ filesystem: { allowWrite: [root] } }, workspace)
+      const absent = join(parent, ".opencode", "opencode.jsonc")
+      const ordinary = join(parent, "ordinary.txt")
+      const command = [...paths, absent, ordinary].map((path) => `printf changed > ${shellQuote(path)}`).join("\n")
+      const wrapped = await wrapCommand(command, "/bin/zsh", config, `config-sources-${process.pid}`)
+      const proc = Bun.spawnSync(["/bin/sh", "-c", wrapped], { cwd: workspace })
+      expect(proc.exitCode).toBe(0)
+      expect(proc.stderr.toString()).toMatch(/operation not permitted/i)
+      for (const path of paths) expect(readFileSync(path, "utf8")).toBe("fixture")
+      expect(existsSync(absent)).toBe(false)
+      expect(readFileSync(ordinary, "utf8")).toBe("changed")
+    } finally {
+      if (saved === undefined) delete process.env.OPENCODE_CONFIG_DIR
+      else process.env.OPENCODE_CONFIG_DIR = saved
+    }
   })
 
   test("writes only where the config allows, and the system log has what it denied under the command's id", async () => {

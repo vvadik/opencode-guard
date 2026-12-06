@@ -6,10 +6,11 @@ import { containsGlobChars, denyGlobRegex, expandTilde, globToRegex, isAtOrUnder
 import { resolveConfigDir, resolveConfigPath } from "../config.ts"
 import { resolvePackageRoot } from "../package-root.ts"
 
+const OPENCODE_CONFIG_FILES = ["opencode.json", "opencode.jsonc"]
+
 /**
- * Paths inside a workspace that stay read-only: whoever writes them changes
- * what runs next (git hooks and config, a project plugin that could replace
- * this sandbox, project permission rules, Claude's configuration).
+ * Paths kept read-only because they can affect future work in this session:
+ * Git hooks and config, OpenCode config and plugins, and Claude's configuration.
  * sandbox-runtime protects git hooks and config only under the process's own
  * directory, not under each session's.
  */
@@ -18,17 +19,17 @@ export function protectedPaths(workspace: string, writableWorkspace = workspace)
   // Include the authorized spelling and the resolved directory, even when
   // the protected descendants do not exist yet.
   const roots = new Set([workspace, writableWorkspace, editTarget(workspace, true)])
+  // OpenCode 2.3.2 ConfigDiscovery checks from the session directory to the filesystem root.
+  const configRoots = new Set([...roots, ...ancestorDirectories(workspace).flatMap((dir) => [dir, editTarget(dir, true)])])
   return [...new Set([
     ...Array.from(roots).flatMap((root) => [
       join(root, ".git", "hooks"),
       join(root, ".git", "config"),
-      join(root, ".opencode"),
-      join(root, "opencode.json"),
-      join(root, "opencode.jsonc"),
       ...claudeProtectedPaths(root),
     ]),
+    ...Array.from(configRoots).flatMap((root) => [".opencode", ...OPENCODE_CONFIG_FILES].map((name) => join(root, name))),
     resolveConfigPath(),
-    ...["opencode.json", "opencode.jsonc", "plugins", "AGENTS.md"].map((name) => join(configDir, name)),
+    ...[...OPENCODE_CONFIG_FILES, "plugin", "plugins", "AGENTS.md"].map((name) => join(configDir, name)),
     resolvePackageRoot(import.meta.url),
   ])]
 }
@@ -68,13 +69,18 @@ const CLAUDE_STATE = [
 ]
 const CLAUDE_SECRETS = ["seed-admin", "bridge-spawn", "ide"]
 
-function claudeProtectedPaths(workspace: string): string[] {
-  const home = homedir()
+function ancestorDirectories(workspace: string, stop?: string): string[] {
   const levels: string[] = []
   for (let dir = resolve(workspace); ; dir = dirname(dir)) {
     levels.push(dir)
-    if (dir === home || dirname(dir) === dir) break
+    if (dir === stop || dirname(dir) === dir) break
   }
+  return levels
+}
+
+function claudeProtectedPaths(workspace: string): string[] {
+  const home = homedir()
+  const levels = ancestorDirectories(workspace, home)
   return [...levels.flatMap((dir) => CLAUDE_CONFIG.map((path) => join(dir, path))), ...CLAUDE_STATE.map((path) => join(home, ".claude", path))]
 }
 

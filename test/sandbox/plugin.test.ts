@@ -502,7 +502,7 @@ describe("sandbox module", () => {
     try {
       const h = await setup()
       const resources = [
-        ...["opencode-guard.json", "opencode.json", "opencode.jsonc", "plugins/local.ts", "AGENTS.md"].map((file) => join(config, file)),
+        ...["opencode-guard.json", "opencode.json", "opencode.jsonc", "plugin/local.ts", "plugins/local.ts", "AGENTS.md"].map((file) => join(config, file)),
         join(resolvePackageRoot(new URL("../../src/config.ts", import.meta.url).href), "bin/sandboxed-shell"),
       ]
       for (const resource of resources) await expect(h.request({ sessionID: "s", action: "edit", resources: [resource] }, "allow")).rejects.toThrow("protected path")
@@ -511,6 +511,35 @@ describe("sandbox module", () => {
       if (saved === undefined) delete process.env.OPENCODE_CONFIG_DIR
       else process.env.OPENCODE_CONFIG_DIR = saved
     }
+  })
+
+  test("protects config sources in the ancestors of a nested session even with host allow", async () => {
+    const h = harness()
+    const project = join(h.workspace, "project")
+    const parent = join(project, "src")
+    const alias = join(project, "alias")
+    const workspace = join(alias, "nested")
+    mkdirSync(join(parent, "nested"), { recursive: true })
+    symlinkSync(parent, alias)
+    const section = () => ({ autoAllowEditInWritablePaths: true, filesystem: { allowWrite: [h.workspace] } })
+    const ctx = { ...h.ctx, location: { directory: workspace, project: { directory: project } } }
+    await setupSandbox(ctx as never, { workspace, section })
+    const request = { sessionID: "s", action: "edit" }
+    const protectedFiles = [
+      "../opencode.json", "../../opencode.jsonc", "../../../opencode.jsonc",
+      "../.opencode/plugin/local.ts", "../../.opencode/plugins/local.ts",
+      join(parent, "opencode.json"),
+    ]
+    for (const resource of protectedFiles) {
+      await expect(h.request({ ...request, resources: [resource] }, "allow")).rejects.toThrow("protected path")
+      await expect(h.request({ ...request, resources: [resource] }, "ask")).rejects.toThrow("protected path")
+    }
+    const ordinary = join(parent, "ordinary.txt")
+    writeFileSync(ordinary, "fixture")
+    await h.request({ ...request, resources: [ordinary] }, "allow")
+    await h.request({ ...request, resources: [ordinary] }, "ask")
+    expect(h.decided.slice(-2).map(({ effect }) => effect)).toEqual(["allow", "allow"])
+    expect(h.prompts).toHaveLength(0)
   })
 
   test("does not grant edits through denies, mixed targets, invalid settings or other permission actions", async () => {
