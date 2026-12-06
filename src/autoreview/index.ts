@@ -10,6 +10,7 @@ import { type T3ThreadMode, t3ThreadMode } from "./t3.ts"
 import {
   actionLine,
   instructions,
+  type Instruction,
   LOOK_ROUNDS,
   type Outcome,
   REVIEW_TIMEOUT_MS,
@@ -205,12 +206,12 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
       started = Date.now()
       let writeScope: WriteScope | undefined
       try { writeScope = options.writeScope?.() } catch { /* Unknown settings are reported as unavailable. */ }
-      let given: string[] = []
+      let given: Instruction[] = []
       try {
         const denyRead = options.unreadable?.()
-        if (denyRead !== undefined) given = instructions(workspace, denyRead)
+        if (denyRead !== undefined) given = instructions(workspace, denyRead, { project: ctx.location.project.directory })
       } catch { /* Continue review without files when the read policy is unavailable. */ }
-      stats.instructionsHash = fingerprint(given.join("\n"))
+      stats.instructionsHash = fingerprint(JSON.stringify(given))
       stats.scopeHash = fingerprint(JSON.stringify(writeScope ?? null))
       const entries = transcriptEntries(messages, event.source?.id, config.answerSource, config.toolAnswers, config.messageAnswers)
       sandboxViolationsCount = entries.reduce((count, entry) => count + (entry.sandboxViolationsCount ?? 0), 0)
