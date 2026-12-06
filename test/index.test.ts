@@ -95,7 +95,6 @@ describe("the two modules wired together", () => {
   })
 
   test("distinguishes the guard's wrapped command from a later shell-hook rewrite", async () => {
-    sandbox = { autoAllowBashIfSandboxed: false }
     const h = harness({ shellEffect: "ask", reply: async () => "<decision>allow</decision>" })
     const stop = await plugin.setup(h.ctx as never)
     try {
@@ -106,6 +105,53 @@ describe("the two modules wired together", () => {
         observed_input: { command: "echo original" },
         native_invocation: { command: "echo changed", guard_wrapped_command: "echo original", cwd: h.workspace },
       })
+    } finally { stop() }
+  })
+
+  test("reviews standalone shell asks and a same-call ask raised before native preparation", async () => {
+    const h = harness({ shellEffect: "ask" })
+    const stop = await plugin.setup(h.ctx as never)
+    const request = { sessionID: "s", action: "shell", resources: ["echo fixture"] }
+    try {
+      await h.request(request)
+      h.handlers["shell.create.before"]!.push(async () => {
+        await h.request({ ...request, source: { type: "tool", messageID: "m", id: "c1" } })
+      })
+      expect((await h.shell("echo fixture", "Print a fixture.", { unsandboxed: false })).content).toBe("(sandboxed)")
+      expect(h.reviews).toHaveLength(2)
+      expect(h.prompts).toHaveLength(2)
+      expect(h.decided.at(-1)).toMatchObject({ request: { action: "shell", resources: ["echo fixture"] }, effect: "allow" })
+    } finally { stop() }
+  })
+
+  test("reviews normal shell asks when the marker, wrapper, or wrapped payload changes", async () => {
+    for (const changed of ["marker", "shell", "payload"]) {
+      const h = harness({ shellEffect: "ask", reply: async () => "<decision>deny</decision><reason>Fixture decision.</reason>" })
+      const stop = await plugin.setup(h.ctx as never)
+      try {
+        if (changed === "marker") h.handlers["tool.execute.before"]!.push((event) => { event.input.command = "echo fixture" })
+        else h.handlers["shell.create.before"]!.push((event) => {
+          if (changed === "shell") event.shell = "/bin/sh"
+          else delete event.env.OPENCODE_GUARD_COMMAND
+        })
+        await expect(h.shell("echo fixture", "Print a fixture.", { unsandboxed: false })).rejects.toThrow("Auto review: Fixture decision.")
+        expect(h.reviews).toHaveLength(1)
+        expect(shellAction(h.reviews[0]!.prompt).native_invocation?.sandbox_wrapper_selected ?? null).toBeNull()
+        expect(h.spawned).toEqual([])
+      } finally { stop() }
+    }
+  })
+
+  test("auto-allows a correlated command after compatible tool input and shell environment hooks", async () => {
+    const h = harness({ shellEffect: "ask" })
+    const stop = await plugin.setup(h.ctx as never)
+    try {
+      h.handlers["tool.execute.before"]!.push((event) => { event.input.command = event.input.command.replace("echo original", "echo fixture") })
+      h.handlers["shell.create.before"]!.push((event) => { event.env = { ...event.env, GUARD_FIXTURE: "compatible" } })
+      expect((await h.shell("echo original", "Print a fixture.", { unsandboxed: false })).content).toBe("(sandboxed)")
+      expect(h.reviews).toEqual([])
+      expect(h.prompts).toEqual([])
+      expect(h.decided.at(-1)).toMatchObject({ request: { resources: ["echo fixture"] }, effect: "allow" })
     } finally { stop() }
   })
 

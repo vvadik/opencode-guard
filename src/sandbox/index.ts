@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto"
+import { isAbsolute } from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import type { PermissionEvaluation } from "@opencode/plugin/promise/permission"
-import { createPasses, escapeInput, escapeShell, observedShellInput, type Passes, type ShellCall, shellDirectory, type ShellReview, splitCommands } from "./escape.ts"
-import { type GuardOptions, refuseCommand, sandboxShell } from "./guard.ts"
+import { createPasses, escapeInput, escapeShell, nativeShellResources, observedShellInput, type Passes, type ShellCall, shellDirectory, type ShellReview, splitCommands } from "./escape.ts"
+import { type GuardOptions, observeNativePreparation, refuseCommand, sandboxShell, WRAPPED_COMMAND_ENV } from "./guard.ts"
 import { type Denials, systemDenials } from "./denials.ts"
 import { autoAllowsSandboxed, sandboxConfig, sandboxSection, wrapCommand } from "./sandbox.ts"
 import { blocked, boundedViolations, SANDBOX_VIOLATIONS, withViolations } from "./violations.ts"
@@ -37,7 +38,8 @@ interface ShellRun {
   marker?: string
   input: ShellReview["observed_input"]
   backgroundInput: () => boolean | null
-  invocation?: () => ShellReview["native_invocation"]
+  invocation?: (sessionID: string) => ShellReview["native_invocation"]
+  checkSandboxed?: (event: PermissionEvaluation) => Promise<boolean>
   commandId?: string
 }
 
@@ -86,24 +88,45 @@ export async function setupSandbox(ctx: Plugin.Context, options: SandboxOptions)
       event.command = event.command.slice(end + 1)
     }
     const sandboxRun = run
-    let wrapped: { command: string; shell: string } | undefined
+    let wrapped: { command: string; shell: string; payload: string } | undefined
     const escapeKey = await sandboxShell(event, { ...guard, wrapped: (command, commandId) => {
       if (sandboxRun?.marker !== undefined) {
         denials.watch(commandId)
         sandboxRun.commandId = commandId
       }
-      wrapped = { command, shell: event.shell }
+      const payload = event.env[WRAPPED_COMMAND_ENV]
+      if (payload) wrapped = { command, shell: event.shell, payload }
     } })
     run ??= escapeKey === undefined ? undefined : runs.get(escapeKey)
     if (!run) return
     const backgroundInput = run.backgroundInput
+    const preparedFor = sandboxRun && observeNativePreparation(event)
+    const selectedWrapper = () => wrapped?.shell === event.shell &&
+      Object.prototype.propertyIsEnumerable.call(event.env, WRAPPED_COMMAND_ENV) &&
+      wrapped.payload === event.env[WRAPPED_COMMAND_ENV] ? wrapped : undefined
+    if (sandboxRun && key !== undefined && preparedFor && ctx.location.workspaceID === undefined) {
+      const check = async (permission: PermissionEvaluation) => {
+        const wrapper = selectedWrapper()
+        const cwd = event.cwd
+        if (!wrapper || event.command !== wrapper.command || !isAbsolute(cwd) || !preparedFor(permission.sessionID)) return false
+        const resources = await nativeShellResources(wrapper.command, { cwd, shell: wrapper.shell }).catch(() => [])
+        if (resources.length === 0 || resources.length !== permission.resources.length ||
+          !resources.every((resource, index) => resource === permission.resources[index])) return false
+        if (runs.get(key) !== sandboxRun || sandboxRun.checkSandboxed !== check || selectedWrapper() !== wrapper ||
+          event.command !== wrapper.command || event.cwd !== cwd || !preparedFor(permission.sessionID)) return false
+        delete sandboxRun.checkSandboxed
+        return true
+      }
+      sandboxRun.checkSandboxed = check
+    }
     // OpenCode resolves cwd and scans this invocation after all shell hooks.
-    run.invocation = () => {
+    run.invocation = (sessionID) => {
+      if (sandboxRun && !preparedFor?.(sessionID)) return null
       let cwd: string | null = null
       try {
         if (ctx.location.workspaceID === undefined) cwd = shellDirectory(options.workspace, event.cwd).path
       } catch { /* A physical directory was not verified. */ }
-      const sandboxWrapper = wrapped?.shell === event.shell ? wrapped : undefined
+      const sandboxWrapper = selectedWrapper()
       return {
         command: event.command, cwd, timeout_ms: Number.isFinite(event.timeout) ? event.timeout : null,
         background: null, background_input: backgroundInput(),
@@ -113,12 +136,9 @@ export async function setupSandbox(ctx: Plugin.Context, options: SandboxOptions)
     }
   })
   // This module's own request always asks, whatever the rules say for `shell`,
-  // and shows the agent's explanation above the command. OpenCode's own check
-  // of a shell call goes ahead unless a rule denies it: the command runs
-  // sandboxed, or carries a pass this module's request already granted. So
-  // rules a client writes on the session (`*: ask`) cannot make every command
-  // ask; only `autoAllowBashIfSandboxed: false` leaves it to the rules.
-  await ctx.permission.hook("evaluate", (event) => {
+  // and shows the agent's explanation above the command. A native ask can
+  // reuse a verified escape or skip review for a matching sandboxed launch.
+  await ctx.permission.hook("evaluate", async (event) => {
     if (event.effect === "deny") return
     if (event.action === "edit" && protectedEdits(event.resources, options.workspace)) {
       event.effect = "deny"
@@ -131,8 +151,10 @@ export async function setupSandbox(ctx: Plugin.Context, options: SandboxOptions)
       event.message = explanation
       event.effect = "ask"
     } else if (event.action === "shell") {
-      const verified = key !== undefined ? passes.nativeCheck(key, event.resources, event.metadata === undefined) : undefined
-      if (event.effect === "ask" && (verified ?? autoAllow())) event.effect = "allow"
+      const native = event.metadata === undefined
+      const verified = key === undefined ? undefined : passes.nativeCheck(key, event.resources, native)
+      const check = native && key !== undefined ? runs.get(key)?.checkSandboxed : undefined
+      if (event.effect === "ask" && (verified ?? (check !== undefined && autoAllow() && await check(event)))) event.effect = "allow"
     } else if (event.action === "edit" && event.effect === "ask") {
       try {
         const section = sandboxSection(options.section())
@@ -263,7 +285,7 @@ export async function setupSandbox(ctx: Plugin.Context, options: SandboxOptions)
       const escape = escapes.get(key)
       if (escape) return escape.review
       const run = runs.get(key)
-      if (run) return { observed_input: run.input, native_invocation: run.invocation?.() ?? null }
+      if (run) return { observed_input: run.input, native_invocation: run.invocation?.(event.sessionID) ?? null }
     },
     /** Deny rules and credential paths the reviewer cannot read in their original form. */
     unreadable: () => {

@@ -53,10 +53,40 @@ export interface GuardOptions {
 }
 
 // OpenCode 2.3.2 sets the first four in native preparation. The wrapper owns the fifth.
-const HOST_ENV = new Set(["AGENT", "OPENCODE", "AI_AGENT", "OPENCODE_SESSION_ID", "OPENCODE_GUARD_COMMAND"])
+const SESSION_ID_ENV = "OPENCODE_SESSION_ID"
+export const WRAPPED_COMMAND_ENV = "OPENCODE_GUARD_COMMAND"
+const HOST_ENV = new Set(["AGENT", "OPENCODE", "AI_AGENT", SESSION_ID_ENV, WRAPPED_COMMAND_ENV])
 const launchEnvironment = (env: ShellEvent["env"]) => Object.fromEntries(
   Object.entries(env).filter(([key, value]) => value !== undefined && !HOST_ENV.has(key)),
 )
+
+function observeSessionID(env: ShellEvent["env"], written: (id: string | undefined) => void): ShellEvent["env"] {
+  return new Proxy(env, {
+    set(target, key, value) {
+      const success = Reflect.set(target, key, value)
+      if (success && key === SESSION_ID_ENV) written(value)
+      return success
+    },
+  })
+}
+
+/** The native shell tool sets the session ID after all create.before hooks. */
+export function observeNativePreparation(event: ShellEvent): ((sessionID: string) => boolean) | undefined {
+  const observe = (value: ShellEvent["env"]) => {
+    let sessionID: string | undefined
+    return { env: observeSessionID(value, (id) => { sessionID = id }), preparedFor: (id: string) => sessionID === id }
+  }
+  let current = observe(event.env)
+  try {
+    Object.defineProperty(event, "env", {
+      configurable: true,
+      enumerable: true,
+      get: () => current.env,
+      set: (value: ShellEvent["env"]) => { current = observe(value) },
+    })
+  } catch { return undefined }
+  return (id) => event.env === current.env && current.preparedFor(id) && current.env[SESSION_ID_ENV] === id
+}
 
 /** OpenCode scans using the chosen shell's dialect. The launcher can replace
  * that shell only if OpenCode will see the same commands and directories. */
@@ -108,12 +138,7 @@ export async function sandboxShell(event: ShellEvent, options: GuardOptions): Pr
       // The native tool writes the session id immediately before prepare reads
       // the timeout. For commands with no native permission check, that read
       // still distinguishes prepare from a write by an earlier shell hook.
-      const observePreparation = (env: ShellEvent["env"]) => new Proxy(env, {
-        set(target, key, value) {
-          if (key === "OPENCODE_SESSION_ID") preparing = true
-          return Reflect.set(target, key, value)
-        },
-      })
+      const observePreparation = (env: ShellEvent["env"]) => observeSessionID(env, () => { preparing = true })
       let env = observePreparation(event.env)
       const approvedEnvironment = launchEnvironment(env)
       const matches = () => !invalid && event.command === launch.command &&
@@ -131,7 +156,7 @@ export async function sandboxShell(event: ShellEvent, options: GuardOptions): Pr
           configurable: false,
           get: () => {
             const prepared = timeoutRead && (launch.background || foregroundNormalized)
-            env.OPENCODE_GUARD_COMMAND = prepared && pass.ready() && matches() ? outside : refusal
+            env[WRAPPED_COMMAND_ENV] = prepared && pass.ready() && matches() ? outside : refusal
             return env
           },
           set: (next: ShellEvent["env"]) => { env = observePreparation(next) },
@@ -153,11 +178,11 @@ export async function sandboxShell(event: ShellEvent, options: GuardOptions): Pr
     }
     const commandId = randomBytes(16).toString("base64url")
     const command = event.command
-    event.env.OPENCODE_GUARD_COMMAND = await options.wrap(command, event.shell, config, commandId)
+    event.env[WRAPPED_COMMAND_ENV] = await options.wrap(command, event.shell, config, commandId)
     event.shell = wrapper
     options.wrapped?.(command, commandId)
   } catch (error) {
-    delete event.env.OPENCODE_GUARD_COMMAND
+    delete event.env[WRAPPED_COMMAND_ENV]
     event.command = refuseCommand(`could not sandbox the command, so it was not run (${(error as Error).message})`)
   }
   return escapeKey

@@ -276,9 +276,14 @@ export interface SplitOptions {
  * sandbox always asks: the whole command is the one part.
  */
 export async function splitCommands(command: string, options: SplitOptions): Promise<string[]> {
+  const parts = await nativeShellResources(command, options)
+  return parts.length > 0 ? parts : [command.trim()]
+}
+
+/** The resources a native shell check uses. An empty scan supplies no evidence for that check. */
+export async function nativeShellResources(command: string, options: SplitOptions): Promise<string[]> {
   // Loaded on first use: it brings much of OpenCode's core with it (about 60 MB).
   const [{ ShellParse }, { Effect }] = await Promise.all([import("@opencode/core/shell/parse"), import("effect")])
   const parsed = await Effect.runPromise(ShellParse.scan(command, options.shell, options.cwd)).catch(() => undefined)
-  const parts = parsed?.commands.map((part) => part.resource) ?? []
-  return parts.length > 0 ? parts : [command.trim()]
+  return parsed?.commands.map((part) => part.resource) ?? []
 }

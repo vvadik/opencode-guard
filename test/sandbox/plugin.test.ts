@@ -84,6 +84,21 @@ describe("sandbox module", () => {
     await expect(denied.shell("echo hi", "e", { unsandboxed: false })).rejects.toThrow("Denied by a rule.")
   })
 
+  test("uses the native resources to distinguish another shell ask during preparation", async () => {
+    const h = await setup({ shellEffect: "ask", externalDirectory: true })
+    h.handlers["permission.evaluate"]!.push(async (event) => {
+      if (event.action !== "external_directory") return
+      const request = { sessionID: event.sessionID, source: event.source, action: "shell" }
+      await h.request({ ...request, resources: ["echo other fixture"] })
+      await h.request({ ...request, resources: ["echo fixture"], metadata: { fixture: true } })
+    })
+    expect((await h.shell("echo fixture", "Print a fixture.", { unsandboxed: false })).content).toBe("(sandboxed)")
+    expect(h.prompts.map(({ request }) => [request.action, request.resources])).toEqual([
+      ["shell", ["echo other fixture"]], ["shell", ["echo fixture"]], ["external_directory", [join(h.workspace, "*")]],
+    ])
+    expect(h.decided.at(-1)).toMatchObject({ request: { action: "shell", resources: ["echo fixture"] }, effect: "allow" })
+  })
+
   test("an invalid autoAllowBashIfSandboxed leaves native asks in place and blocks both shell modes", async () => {
     const config = join(tempDir("toggle-config"), "opencode-guard.json")
     for (const value of ["false", null, 0, {}, []]) {
