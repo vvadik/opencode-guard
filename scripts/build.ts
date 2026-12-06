@@ -1,5 +1,6 @@
 import { chmod, copyFile, stat } from "node:fs/promises"
 import { join } from "node:path"
+import { sandboxRuntimePatch } from "./sandbox-runtime.ts"
 
 const root = join(import.meta.dir, "..")
 const dist = join(root, "dist")
@@ -10,6 +11,7 @@ for (const [entry, target] of [["index", "bun"], ["cli", "node"]] as const) {
     target,
     format: "esm",
     packages: "external",
+    plugins: entry === "index" ? [sandboxRuntimePatch(true)] : [],
   })
   if (!result.success) throw new AggregateError(result.logs, `Could not build ${entry}`)
 }

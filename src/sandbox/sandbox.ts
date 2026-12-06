@@ -1,4 +1,6 @@
-import { SandboxManager, SandboxRuntimeConfigSchema, type SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime"
+import type { SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime"
+import { SandboxRuntimeConfigSchema } from "@anthropic-ai/sandbox-runtime/dist/sandbox/sandbox-config.js"
+import { SandboxManager } from "@anthropic-ai/sandbox-runtime/dist/sandbox/sandbox-manager.js"
 import { containsGlobChars, normalizePathForSandbox } from "@anthropic-ai/sandbox-runtime/dist/sandbox/sandbox-utils.js"
 import { claudeUnreadable, protectedPaths } from "./paths.ts"
 

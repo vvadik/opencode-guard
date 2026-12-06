@@ -5,7 +5,7 @@ import { join, resolve } from "node:path"
 
 // In the fields' own descriptions: OpenCode sets the shell tool's description anew for each request.
 const UNSANDBOXED = [
-  "Every command runs in a sandbox: it can write only the workspace (this session's directory) and the directories the user's sandbox settings allow; reads and network access follow those settings too.",
+  "Every command runs in a sandbox by default. Writes are limited to this session's workspace, configured allowWrite paths, and runtime exceptions for system devices and /tmp/claude scratch space. Protected paths and denyWrite rules still apply. Writes in ~/.npm/_logs and ~/.claude/debug require workspace coverage or an explicit allowWrite rule. Reads and network access follow the sandbox settings.",
   "Set this to true to run the command outside the sandbox, only after a command just failed because the sandbox blocked it and it really has to run unconfined.",
   "Signs that the sandbox blocked it: a `<sandbox_violations>` block after the output, which lists what was denied; `Operation not permitted` on a file or network operation; a setuid program such as `ps` refusing to run; a connection the settings block. Commands also fail for reasons that have nothing to do with the sandbox (missing files, wrong arguments, network trouble); those are not a reason to leave it.",
   "When the sandbox caused the failure, run the command again with this set, rather than asking in prose first or working around the sandbox: the call itself asks the user before it runs.",

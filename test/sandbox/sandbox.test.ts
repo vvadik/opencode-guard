@@ -121,6 +121,52 @@ describe("sandboxSection", () => {
 const nested = Bun.spawnSync(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true"]).exitCode !== 0
 
 describe.skipIf(nested)("wrapCommand (real sandbox)", () => {
+  test("keeps optional home directories read-only unless an explicit write rule covers the target", async () => {
+    const home = tempDir("sandbox-write-home")
+    const workspace = join(home, "workspace")
+    const npmLogs = join(home, ".npm/_logs")
+    const claudeDebug = join(home, ".claude/debug")
+    const allowed = join(npmLogs, "allowed")
+    for (const dir of [workspace, allowed, claudeDebug]) mkdirSync(dir, { recursive: true })
+    writeFileSync(join(npmLogs, "read.txt"), "npm fixture")
+    writeFileSync(join(claudeDebug, "read.txt"), "claude fixture")
+    const saved = process.env.HOME
+    process.env.HOME = home
+    try {
+      const run = async (filesystem: { allowWrite?: string[]; denyWrite?: string[] }, command: string) => {
+        const config = sandboxConfig({ filesystem }, workspace)
+        const wrapped = await wrapCommand(command, "/bin/zsh", config, `home-scope-${process.pid}`)
+        return Bun.spawnSync(["/bin/sh", "-c", wrapped], { cwd: workspace })
+      }
+      const workspaceFile = join(workspace, "fixture.txt")
+      const npmSibling = join(npmLogs, "sibling.txt")
+      const claudeSibling = join(claudeDebug, "sibling.txt")
+      const defaults = await run({}, [
+        `/bin/cat ${shellQuote(join(npmLogs, "read.txt"))} ${shellQuote(join(claudeDebug, "read.txt"))}`,
+        "printf fixture > /dev/null && echo device-ok",
+        ...[workspaceFile, npmSibling, claudeSibling].map((path) => `printf fixture > ${shellQuote(path)}`),
+      ].join("\n"))
+      expect(defaults.stdout.toString()).toContain("npm fixtureclaude fixture")
+      expect(defaults.stdout.toString()).toContain("device-ok")
+      expect(readFileSync(workspaceFile, "utf8")).toBe("fixture")
+      expect(existsSync(npmSibling)).toBe(false)
+      expect(existsSync(claudeSibling)).toBe(false)
+      const allowedFile = join(allowed, "fixture.txt")
+      const globFile = join(claudeDebug, "allowed-fixture.txt")
+      const denied = join(allowed, "denied.txt")
+      await run({ allowWrite: [allowed, join(claudeDebug, "allowed-*.txt")], denyWrite: [denied] },
+        [allowedFile, globFile, npmSibling, claudeSibling, denied].map((path) => `printf fixture > ${shellQuote(path)}`).join("\n"))
+      expect(readFileSync(allowedFile, "utf8")).toBe("fixture")
+      expect(readFileSync(globFile, "utf8")).toBe("fixture")
+      expect(existsSync(npmSibling)).toBe(false)
+      expect(existsSync(claudeSibling)).toBe(false)
+      expect(existsSync(denied)).toBe(false)
+    } finally {
+      if (saved === undefined) delete process.env.HOME
+      else process.env.HOME = saved
+    }
+  })
+
   test("Seatbelt and the reviewer anchor a relative read deny at the host process cwd", async () => {
     const root = tempDir("relative-read-rule")
     const workspace = join(root, "workspace")

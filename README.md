@@ -22,6 +22,8 @@ BUN_BE_BUN=1 /opt/homebrew/bin/opencode scripts/build.ts
 
 Add the absolute path of the built package directory to `plugins` in `opencode.json` or `opencode.jsonc`. Keep its runtime dependencies installed. OpenCode loads the server bundle and raw TUI entry from the same declaration.
 
+The build includes a local patch to the pinned sandbox-runtime manager in the server bundle. The build leaves the installed dependency and package caches intact.
+
 ```json
 {
   "plugins": ["/absolute/path/to/opencode-guard"],
@@ -67,6 +69,8 @@ A starter `opencode-guard.json` for local use
 ```
 
 Only the session's own directory is writable as the workspace, not OpenCode's project directory: that is the enclosing git root, which can be far wider.
+
+The macOS shell sandbox allows writes to the session workspace and configured `allowWrite` paths, subject to `denyWrite` and guard protections. The runtime also allows its required device paths (`/dev/stdout`, `/dev/stderr`, `/dev/null`, `/dev/tty`, `/dev/dtracehelper`, `/dev/autofs_nowait`) and default scratch space (`/tmp/claude`, physically `/private/tmp/claude`). Enabling `allowPty` also permits PTY device access. Writes to `~/.npm/_logs` and `~/.claude/debug` require workspace coverage or an explicit `allowWrite` rule. Reads continue to follow the read policy. If `CLAUDE_CODE_TMPDIR` or `CLAUDE_TMPDIR` points elsewhere, that destination needs its own writable scope.
 
 The runtime accepts filesystem paths as strings and treats `*`, `?`, `[` and `]` in those strings as glob syntax. If a workspace or a guard-generated protection contains one of these characters, the guard reports the path, blocks shell execution and disables the writable-path edit shortcut. Patterns explicitly configured in `sandbox.filesystem` keep their glob behavior.
 

@@ -147,6 +147,8 @@ describe("escapeInput", () => {
     expect(() => Schema.decodeUnknownSync(input)({ command: "ls", unsandboxed: "yes" })).toThrow()
     const schema = JSON.stringify(Schema.toJsonSchemaDocument(input))
     expect(schema).toContain("Every command runs in a sandbox")
+    expect(schema).toContain("system devices and /tmp/claude scratch space")
+    expect(schema).toContain("Writes in ~/.npm/_logs and ~/.claude/debug require workspace coverage or an explicit allowWrite rule.")
     expect(schema).toContain("Required with `unsandboxed`")
     expect(escapeInput({ type: "object" })).toBeUndefined()
     expect(escapeInput(Schema.Struct({ command: Schema.String }))).toBeUndefined()
