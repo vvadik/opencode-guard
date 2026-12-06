@@ -112,6 +112,18 @@ function resolvePackageRoot(metaUrl) {
 import { accessSync, constants, statSync } from "node:fs";
 import { dirname as dirname2, join as join3 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
+
+// src/sandbox/escape.ts
+var UNSANDBOXED = [
+  "Every command runs in a sandbox by default. Writes are limited to this session's workspace, configured allowWrite paths, and runtime exceptions for system devices and /tmp/claude scratch space. Protected paths and denyWrite rules still apply. Writes in ~/.npm/_logs and ~/.claude/debug require workspace coverage or an explicit allowWrite rule. Reads and network access follow the sandbox settings.",
+  "Set this to true to run the command outside the sandbox, only after a command just failed because the sandbox blocked it and it really has to run unconfined.",
+  "Signs that the sandbox blocked it: a `<sandbox_violations>` block after the output, which lists what was denied; `Operation not permitted` on a file or network operation; a setuid program such as `ps` refusing to run; a connection the settings block. Commands also fail for reasons that have nothing to do with the sandbox (missing files, wrong arguments, network trouble); those are not a reason to leave it.",
+  "When the sandbox caused the failure, run the command again with this set, rather than asking in prose first or working around the sandbox: the call itself asks the user before it runs.",
+  "A block on a credential, a file or a host the task does not involve is the sandbox doing its job: tell the user instead of retrying."
+].join(" ");
+var PASSES = Symbol.for("opencode-guard.escape-approvals");
+
+// src/sandbox/guard.ts
 function resolveWrapper(metaUrl = import.meta.url) {
   const wrapper = join3(resolvePackageRoot(metaUrl), "bin", "sandboxed-shell");
   if (!statSync(wrapper).isFile())
@@ -121,28 +133,35 @@ function resolveWrapper(metaUrl = import.meta.url) {
 }
 var moduleDirectory = dirname2(fileURLToPath2(import.meta.url));
 var WRAPPER = join3(moduleDirectory, moduleDirectory.endsWith("/sandbox") ? "../../bin/sandboxed-shell" : "../bin/sandboxed-shell");
+var HOST_ENV = new Set(["AGENT", "OPENCODE", "AI_AGENT", "OPENCODE_SESSION_ID", "OPENCODE_GUARD_COMMAND"]);
 
 // src/sandbox/sandbox.ts
-import { SandboxManager, SandboxRuntimeConfigSchema } from "@anthropic-ai/sandbox-runtime";
+import { SandboxRuntimeConfigSchema } from "@anthropic-ai/sandbox-runtime/dist/sandbox/sandbox-config.js";
+import { SandboxManager } from "@anthropic-ai/sandbox-runtime/dist/sandbox/sandbox-manager.js";
+import { containsGlobChars as containsGlobChars2, normalizePathForSandbox as normalizePathForSandbox2 } from "@anthropic-ai/sandbox-runtime/dist/sandbox/sandbox-utils.js";
 
 // src/sandbox/paths.ts
+import { lstatSync, realpathSync, statSync as statSync2 } from "node:fs";
 import { homedir as homedir3 } from "node:os";
 import { basename, dirname as dirname3, isAbsolute, join as join4, resolve as resolve2 } from "node:path";
 import { macGetMandatoryDenyEntries } from "@anthropic-ai/sandbox-runtime/dist/sandbox/macos-sandbox-utils.js";
 import { containsGlobChars, denyGlobRegex, expandTilde, globToRegex, isAtOrUnder, normalizePathForSandbox, removeTrailingGlobSuffix } from "@anthropic-ai/sandbox-runtime/dist/sandbox/sandbox-utils.js";
-function protectedPaths(workspace) {
+function protectedPaths(workspace, writableWorkspace = workspace) {
   const configDir = resolveConfigDir();
-  return [
-    join4(workspace, ".git", "hooks"),
-    join4(workspace, ".git", "config"),
-    join4(workspace, ".opencode"),
-    join4(workspace, "opencode.json"),
-    join4(workspace, "opencode.jsonc"),
+  const roots = new Set([workspace, writableWorkspace, editTarget(workspace, true)]);
+  return [...new Set([
+    ...Array.from(roots).flatMap((root) => [
+      join4(root, ".git", "hooks"),
+      join4(root, ".git", "config"),
+      join4(root, ".opencode"),
+      join4(root, "opencode.json"),
+      join4(root, "opencode.jsonc"),
+      ...claudeProtectedPaths(root)
+    ]),
     resolveConfigPath(),
     ...["opencode.json", "opencode.jsonc", "plugins", "AGENTS.md"].map((name) => join4(configDir, name)),
-    resolvePackageRoot(import.meta.url),
-    ...claudeProtectedPaths(workspace)
-  ];
+    resolvePackageRoot(import.meta.url)
+  ])];
 }
 var CLAUDE_CONFIG = [
   ".claude/skills",
@@ -191,6 +210,35 @@ function claudeProtectedPaths(workspace) {
 function claudeUnreadable() {
   return CLAUDE_SECRETS.map((path) => join4(homedir3(), ".claude", path));
 }
+function editTarget(path, allowDirectory = false) {
+  const missing = [];
+  for (;; ) {
+    try {
+      const real = realpathSync(path);
+      const stat = statSync2(real);
+      if (stat.isDirectory() && (missing.length > 0 || allowDirectory))
+        return join4(real, ...missing);
+      if (missing.length > 0 || !stat.isFile() || stat.nlink > 1)
+        throw new Error("Not an unambiguous edit target");
+      return real;
+    } catch (error) {
+      if (error.code !== "ENOENT")
+        throw error;
+      try {
+        lstatSync(path);
+        throw new Error("Unresolved symlink");
+      } catch (error) {
+        if (error.code !== "ENOENT")
+          throw error;
+      }
+      const name = basename(path);
+      if (!name || name === "." || name === ".." || dirname3(path) === path)
+        throw new Error("Unresolved parent");
+      missing.unshift(name);
+      path = dirname3(path);
+    }
+  }
+}
 
 // src/sandbox/sandbox.ts
 function sandboxSection(sandbox) {
@@ -204,7 +252,16 @@ function runtimeKeys() {
     schema = schema._def.schema;
   return new Set(Object.keys(schema.shape));
 }
+function literalSandboxPath(path) {
+  if (containsGlobChars2(path)) {
+    throw new Error(`sandbox-runtime cannot represent ${JSON.stringify(path)} as a literal filesystem path. Use workspace and guard paths without *, ?, [ or ].`);
+  }
+  return path;
+}
 function sandboxConfig(sandbox, workspace) {
+  if (Object.hasOwn(sandbox, "autoAllowBashIfSandboxed") && typeof sandbox.autoAllowBashIfSandboxed !== "boolean") {
+    throw new Error("sandbox.autoAllowBashIfSandboxed must be a boolean");
+  }
   const keys = runtimeKeys();
   const shared = Object.fromEntries(Object.entries(sandbox).filter(([key]) => keys.has(key) && key !== "network" && key !== "filesystem"));
   for (const [name, section, lists] of [
@@ -230,14 +287,15 @@ function sandboxConfig(sandbox, workspace) {
     throw new Error("sandbox.network.unrestricted must be a boolean");
   if (unrestricted && (("allowedDomains" in network) || ("deniedDomains" in network)))
     throw new Error("sandbox.network.unrestricted cannot be combined with domain rules");
+  const writableWorkspace = literalSandboxPath(normalizePathForSandbox2(workspace, { literal: true }));
   const config = SandboxRuntimeConfigSchema.parse({
     ...shared,
     network: { allowedDomains: [], deniedDomains: [], ...network, strictAllowlist: true },
     filesystem: {
       allowRead: fs.allowRead ?? [],
-      denyRead: [...fs.denyRead ?? [], ...claudeUnreadable()],
-      allowWrite: [...fs.allowWrite ?? [], workspace],
-      denyWrite: [...fs.denyWrite ?? [], ...protectedPaths(workspace)]
+      denyRead: [...fs.denyRead ?? [], ...claudeUnreadable().map(literalSandboxPath)],
+      allowWrite: [...fs.allowWrite ?? [], writableWorkspace],
+      denyWrite: [...fs.denyWrite ?? [], ...protectedPaths(workspace, writableWorkspace).map(literalSandboxPath)]
     }
   });
   if (unrestricted)
