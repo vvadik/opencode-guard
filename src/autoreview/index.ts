@@ -4,7 +4,7 @@ import type { PermissionEvaluation } from "@opencode/plugin/promise/permission"
 import type { ShellReview } from "../sandbox/escape.ts"
 import { atPath, type AutoReviewConfig, type ModelRef, loadAutoReview, readEscalationMode } from "./config.ts"
 import { words } from "./i18n.ts"
-import { fingerprint, logReview, reviewRevision } from "./log.ts"
+import { logReview, type PermissionDecision, type ReviewStats } from "./log.ts"
 import { look } from "./look.ts"
 import { isRememberPattern, memoryPrefix, rememberedPermissions, rememberPattern } from "./memory.ts"
 import { Processes } from "./processes.ts"
@@ -185,7 +185,7 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
     if ("mode" in read) return read.mode !== "auto"
     if (!modeUnknown.has(sessionID)) {
       modeUnknown.add(sessionID)
-      logReview({ schemaVersion: 2, type: "skip", time: new Date().toISOString(), sessionID, cwd: workspace, reason: read.unknown })
+      logReview({ type: "skip", time: new Date().toISOString() })
     }
     return true
   }
@@ -193,7 +193,7 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
   /** Automatic decision under one deadline. A timely T3 handoff needs no verdict. */
   async function review(event: PermissionEvaluation, config: AutoReviewConfig | Error, timeoutMs: number) {
     const progress = reviewProgress()
-    const stats = { phase: "host", contextMs: 0, prepareMs: 0, promptTokens: 0, omitted: 0, truncated: 0, instructionsHash: "", scopeHash: "" }
+    const stats: ReviewStats = { phase: "host", contextMs: 0, prepareMs: 0, promptTokens: 0, omitted: 0, truncated: 0 }
     let sandboxViolationsCount = 0
     let phaseStarted = Date.now()
     let t3 = false
@@ -230,8 +230,6 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
           if (denyRead !== undefined) given = instructions(workspace, denyRead, { project: ctx.location.project.directory })
         } catch { /* Continue review without files when the read policy is unavailable. */ }
         checkDeadline()
-        stats.instructionsHash = fingerprint(JSON.stringify(given))
-        stats.scopeHash = fingerprint(JSON.stringify(writeScope ?? null))
         const entries = transcriptEntries(messages, event.source?.id, config.answerSource, config.toolAnswers, config.messageAnswers)
         sandboxViolationsCount = entries.reduce((count, entry) => count + (entry.sandboxViolationsCount ?? 0), 0)
         const prompt = reviewPrompt({
@@ -268,7 +266,14 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
     }
     if (stats.phase === "context") stats.contextMs = Date.now() - phaseStarted
     if (stats.phase === "prepare") stats.prepareMs = Date.now() - phaseStarted
-    return { ...result, action, t3, stats, sandboxViolationsCount, calls: progress.calls.map(({ started, ...call }, index) => ({ ...call, ...(result.outcome.kind === "timeout" && index === progress.calls.length - 1 && call.status !== "completed" ? { ms: Date.now() - started, status: "timeout" } : call.status === "running" ? { ms: Date.now() - started, status: "interrupted" } : {}) })), lookups: progress.lookups, repairs: progress.repairs }
+    const calls = progress.calls.map(({ started, ...call }, index) => {
+      if (result.outcome.kind === "timeout" && index === progress.calls.length - 1 && call.status !== "completed") {
+        return { ...call, ms: Date.now() - started, status: "timeout" as const }
+      }
+      if (call.status === "running") return { ...call, ms: Date.now() - started, status: "interrupted" as const }
+      return call
+    })
+    return { ...result, action, t3, stats, sandboxViolationsCount, calls, lookups: progress.lookups, repairs: progress.repairs }
   }
 
   /** The line on the prompt saying why the review left the request to the user. */
@@ -306,42 +311,30 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
     if (config === undefined) return
     const reviewID = randomUUID()
     const started = Date.now()
-    const base = { schemaVersion: 2, reviewID, time: new Date(started).toISOString(), sessionID: event.sessionID, ...(event.source && { callID: event.source.id }), cwd: workspace, action: event.action, resources: truncate(event.resources.join("\n"), 500), codeRevision: reviewRevision, opencodeVersion: ctx.app.version }
     const unsandboxed = atPath(event.metadata, "input.unsandboxed")
-    const reviewFields = { ...base, type: "review", escalationMode, ...(typeof unsandboxed === "boolean" && { unsandboxed }) }
     const timeoutMs = config instanceof Error ? REVIEW_TIMEOUT_MS : config.timeoutMs
     const done = await review(event, config, timeoutMs)
     if (!done) return // T3 handles the request in this mode.
     const { outcome } = done
-    if (!(config instanceof Error)) {
-      logReview({
-        ...reviewFields,
-        policyHash: fingerprint(config.policy),
-        model: `${config.model.providerID}/${config.model.id}`,
-        ...(config.model.variant && { variant: config.model.variant }),
-        ms: Date.now() - started,
-        rounds: done.rounds,
-        stats: done.stats,
-        calls: done.calls,
-        lookups: done.lookups,
-        repairs: done.repairs,
-        sandboxViolationsCount: done.sandboxViolationsCount,
-        ...((outcome.kind !== "verdict" || outcome.verdict.decision === "ask") && { escalatedTo: escalationMode }),
-        outcome: outcome.kind === "verdict" ? outcome.verdict.decision : outcome.kind,
-        ...(outcome.kind === "verdict" && outcome.verdict.reason && { reason: outcome.verdict.reason }),
-        ...(outcome.kind === "error" && { error: outcome.error }),
-        ...(done.answer !== undefined && { answer: truncate(done.answer, 500) }),
-      })
-      if (outcome.kind === "verdict" && outcome.verdict.decision !== "ask") {
-        event.effect = outcome.verdict.decision
-        if (outcome.verdict.decision === "deny") event.message = [event.message, `${REVIEW}${why(outcome, timeoutMs)}`].filter(Boolean).join("\n")
-        else if (event.source) approved.add(event.source.id)
-        return
-      }
-    } else {
-      logReview({ ...reviewFields, escalatedTo: escalationMode, outcome: outcome.kind,
-        ...(outcome.kind === "error" && { error: outcome.error }), ms: Date.now() - started, rounds: 0,
-      })
+    logReview({
+      type: "review", reviewID, time: new Date(started).toISOString(), action: event.action, escalationMode,
+      ...(typeof unsandboxed === "boolean" && { unsandboxed }),
+      ...(config instanceof Error && { configurationError: true }),
+      ms: Date.now() - started,
+      rounds: done.rounds,
+      stats: done.stats,
+      calls: done.calls,
+      lookups: done.lookups,
+      repairs: done.repairs,
+      sandboxViolationsCount: done.sandboxViolationsCount,
+      ...((outcome.kind !== "verdict" || outcome.verdict.decision === "ask") && { escalatedTo: escalationMode }),
+      outcome: outcome.kind === "verdict" ? outcome.verdict.decision : outcome.kind,
+    })
+    if (outcome.kind === "verdict" && outcome.verdict.decision !== "ask") {
+      event.effect = outcome.verdict.decision
+      if (outcome.verdict.decision === "deny") event.message = [event.message, `${REVIEW}${why(outcome, timeoutMs)}`].filter(Boolean).join("\n")
+      else if (event.source) approved.add(event.source.id)
+      return
     }
     const message = [event.message, `${REVIEW}${why(outcome, timeoutMs)}`].filter(Boolean).join("\n")
     if (escalationMode === "deny") {
@@ -368,8 +361,7 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
     }
     standIns.set(stand, prompt)
     const prompted = Date.now()
-    let decision = "interrupted"
-    let feedback: string | undefined
+    let decision: PermissionDecision = "interrupted"
     try {
       await ctx.permission.assert({
         sessionID: event.sessionID,
@@ -399,11 +391,10 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
       event.effect = "deny"
       event.message = error.message
       decision = "reject-with-feedback"
-      feedback = truncate(error.message, 500)
     } finally {
       standIns.delete(stand)
       if (prompt.requestID) pending.delete(prompt.requestID)
-      logReview({ ...base, type: "permission", time: new Date().toISOString(), promptedAt: new Date(prompted).toISOString(), decision, ms: Date.now() - prompted, ...(feedback && { feedback }) })
+      logReview({ type: "permission", reviewID, time: new Date().toISOString(), promptedAt: new Date(prompted).toISOString(), decision, ms: Date.now() - prompted })
     }
   })
   // An auto-approved call says so above its output.

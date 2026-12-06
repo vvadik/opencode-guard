@@ -526,7 +526,7 @@ export interface ReviewProgress {
   rounds: number
   answer?: string
   readonly calls: { started: number; ms: number; promptTokens: number; status: "running" | "completed" | "error" }[]
-  readonly lookups: { kind: string; target: string; ms: number; tokens: number }[]
+  readonly lookups: { kind: Lookup["kind"]; ms: number; tokens: number }[]
   repairs: number
 }
 
@@ -575,7 +575,7 @@ export async function runReview(prompt: string, ask: (prompt: string, signal: Ab
       checkDeadline()
       const started = Date.now()
       const text = lookAt(lookup)
-      progress.lookups.push({ kind: lookup.kind, target: lookup.kind === "process" ? String(lookup.pid) : lookup.path, ms: Date.now() - started, tokens: approxTokens(text) })
+      progress.lookups.push({ kind: lookup.kind, ms: Date.now() - started, tokens: approxTokens(text) })
       return { lookup, text }
     })
     checkDeadline()

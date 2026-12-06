@@ -76,7 +76,8 @@ describe("auto review module", () => {
     expect(h.reviews).toHaveLength(1)
     const rows = readFileSync(reviewLogPath(), "utf8").trim().split("\n").map((line) => JSON.parse(line))
     const last = rows.at(-1)
-    expect(last).toMatchObject({ type: "review", outcome: "deny", reason: "用户明确禁止修改此文件" })
+    expect(last).toMatchObject({ type: "review", outcome: "deny" })
+    expect(last).not.toHaveProperty("reason")
     expect(rows.some((row) => row.reviewID === last.reviewID && row.type === "permission")).toBe(false)
     const after = { tool: "edit", id: "c1", status: "completed", result: { content: "Unrelated output." } }
     await h.run("tool.execute.after", after)
@@ -207,33 +208,43 @@ describe("auto review module", () => {
     expect(last).toMatchObject({ type: "review", outcome: "timeout", escalationMode: "deny", escalatedTo: "deny" })
   })
 
-  test("logs every review: what it reviewed, with which model, how long it took and how it ended", async () => {
-    const replies = ['<list path="."/>', "<decision>ask</decision><reason>writes the desktop</reason>"]
-    const h = await setup({ reply: async () => replies.shift()!, section: () => ({ ...SECTION, variant: "high" }) })
-    await h.request(edit())
+  test("logs review diagnostics and decisions without command parameters, paths or raw replies", async () => {
+    const sensitive = "PRIVATE_REVIEW_FIXTURE"
+    const replies = [`<list path="${sensitive}-lookup"/>`, `<decision>ask</decision><reason>${sensitive}-reason</reason>`]
+    const h = await setup({ reply: async () => replies.shift()!, section: () => ({ ...SECTION,
+      model: `${sensitive}-provider/${sensitive}-model`, variant: `${sensitive}-variant`, policy: [`${sensitive}-policy`],
+    }) })
+    await h.request({
+      ...edit(),
+      sessionID: `${sensitive}-session`,
+      source: { ...edit().source!, id: `${sensitive}-call` },
+      action: "shell",
+      resources: [`${sensitive}-resource`],
+      metadata: { input: { command: `${sensitive}-command`, workdir: `${sensitive}-workdir`, unsandboxed: true, explanation: `${sensitive}-explanation` } },
+    })
+    expect(h.prompts[0]!.message).toContain(`${sensitive}-reason`)
     const h2 = await setup({ reply: async () => "<decision>allow</decision>" })
     await h2.request(edit("c2"))
-    const all = readFileSync(reviewLogPath(), "utf8").trim().split("\n").map((line) => JSON.parse(line))
+    const raw = readFileSync(reviewLogPath(), "utf8")
+    expect(raw).not.toContain(sensitive)
+    expect(raw).not.toContain(h.workspace)
+    const all = raw.trim().split("\n").map((line) => JSON.parse(line))
     const lines = all.filter((line) => line.type === "review")
     expect(lines.slice(-2)).toMatchObject([
       {
         time: expect.any(String),
-        sessionID: "s",
-        action: "edit",
-        resources: "/Users/x/Desktop/a",
-        model: "p/m",
-        variant: "high",
+        action: "shell",
+        unsandboxed: true,
         ms: expect.any(Number),
         rounds: 2,
         outcome: "ask",
-        reason: "writes the desktop",
-        answer: "<decision>ask</decision><reason>writes the desktop</reason>",
       },
-      { time: expect.any(String), sessionID: "s", action: "edit", resources: "/Users/x/Desktop/a", model: "p/m", ms: expect.any(Number), rounds: 1, outcome: "allow", answer: "<decision>allow</decision>" },
+      { time: expect.any(String), action: "edit", ms: expect.any(Number), rounds: 1, outcome: "allow" },
     ])
     const blocked = lines.at(-2)!
     const decisions = all.filter((line) => line.reviewID === blocked.reviewID).map((line) => ({ type: line.type, decision: line.decision }))
-    expect(blocked).toMatchObject({ schemaVersion: 2, reviewID: expect.any(String), callID: "c1", cwd: h.workspace, codeRevision: expect.any(String), opencodeVersion: "2.3.2", escalationMode: "ask", escalatedTo: "ask", sandboxViolationsCount: 0, policyHash: expect.any(String), repairs: 0, stats: { promptTokens: expect.any(Number), omitted: 0, truncated: 0 }, lookups: [{ kind: "list", target: "." }], calls: [{ status: "completed" }, { status: "completed" }] })
+    expect(blocked).toMatchObject({ schemaVersion: 3, reviewID: expect.any(String), codeRevision: expect.any(String), escalationMode: "ask", escalatedTo: "ask", sandboxViolationsCount: 0, repairs: 0, stats: { promptTokens: expect.any(Number), omitted: 0, truncated: 0 }, calls: [{ status: "completed" }, { status: "completed" }] })
+    expect(blocked.lookups).toEqual([{ kind: "list", ms: expect.any(Number), tokens: expect.any(Number) }])
     expect(decisions).toEqual([{ type: "review", decision: undefined }, { type: "permission", decision: "allow" }])
   })
 
@@ -283,24 +294,33 @@ describe("auto review module", () => {
     expect(h.reviews).toHaveLength(1)
   })
 
-  test("records rejected permission answers and feedback under the original review ID", async () => {
-    for (const answer of ["reject", { feedback: "Leave it alone" }] as const) {
+  test("records rejected permission decisions under the original review ID without logging feedback", async () => {
+    for (const answer of ["reject", { feedback: "PRIVATE_PERMISSION_FEEDBACK" }] as const) {
       const h = await setup({ answer })
-      await expect(h.request(edit())).rejects.toBeDefined()
-      const rows = readFileSync(reviewLogPath(), "utf8").trim().split("\n").map((line) => JSON.parse(line)).slice(-2)
+      if (answer === "reject") await expect(h.request(edit())).rejects.toBeDefined()
+      else await expect(h.request(edit())).rejects.toThrow(answer.feedback)
+      const raw = readFileSync(reviewLogPath(), "utf8")
+      expect(raw).not.toContain("PRIVATE_PERMISSION_FEEDBACK")
+      const rows = raw.trim().split("\n").map((line) => JSON.parse(line)).slice(-2)
       expect(rows[0].type).toBe("review")
       expect(rows[1].reviewID).toBe(rows[0].reviewID)
       expect(rows[1].decision).toBe(answer === "reject" ? "reject" : "reject-with-feedback")
-      if (answer !== "reject") expect(rows[1].feedback).toBe(answer.feedback)
+      expect(rows[1]).not.toHaveProperty("feedback")
     }
   })
 
-  test("a later-round generation failure preserves its actual call count and last reply", async () => {
+  test("a later-round generation failure keeps its call count and excludes raw errors and replies from JSONL", async () => {
     let calls = 0
-    const h = await setup({ reply: async () => { if (++calls === 1) return '<list path="."/>'; throw new Error("provider unavailable") } })
+    const h = await setup({ reply: async () => {
+      if (++calls === 1) return '<list path="PRIVATE_MODEL_REPLY"/>'
+      throw new Error("PRIVATE_MODEL_ERROR")
+    } })
     await h.request(edit())
-    const rows = readFileSync(reviewLogPath(), "utf8").trim().split("\n").map((line) => JSON.parse(line)).slice(-2)
-    expect(rows[0]).toMatchObject({ type: "review", rounds: 2, outcome: "error", answer: '<list path="."/>', calls: [{ status: "completed" }, { status: "error" }] })
+    expect(h.prompts[0]!.message).toContain("PRIVATE_MODEL_ERROR")
+    const raw = readFileSync(reviewLogPath(), "utf8")
+    expect(raw).not.toContain("PRIVATE_MODEL_")
+    const rows = raw.trim().split("\n").map((line) => JSON.parse(line)).slice(-2)
+    expect(rows[0]).toMatchObject({ type: "review", rounds: 2, outcome: "error", calls: [{ status: "completed" }, { status: "error" }] })
   })
 
   test("configuration failures are visible and logged without invoking a model", async () => {
@@ -309,7 +329,7 @@ describe("auto review module", () => {
     expect(h.reviews).toEqual([])
     expect(h.prompts[0]!.message).toContain("Invalid autoReview configuration")
     const rows = readFileSync(reviewLogPath(), "utf8").trim().split("\n").map((line) => JSON.parse(line)).slice(-2)
-    expect(rows[0]).toMatchObject({ type: "review", outcome: "error", rounds: 0 })
+    expect(rows[0]).toMatchObject({ type: "review", outcome: "error", configurationError: true, rounds: 0 })
     expect(rows[1].reviewID).toBe(rows[0].reviewID)
   })
 
@@ -442,14 +462,16 @@ describe("under T3 Code", () => {
   })
 
   test("leaves the request to T3 when the mode cannot be read, and logs why once per session", async () => {
-    const h = await setup({ ...t3, t3Mode: () => ({ unknown: "test: no state database" }) })
+    const h = await setup({ ...t3, t3Mode: () => ({ unknown: "PRIVATE_T3_DATABASE_PATH" }) })
     await h.request(edit("c1"))
     await h.request(edit("c2"))
     expect(h.reviews).toEqual([])
     expect(h.prompts).toHaveLength(2)
-    const lines = readFileSync(reviewLogPath(), "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((line) => line.type === "skip" && line.reason === "test: no state database")
+    const raw = readFileSync(reviewLogPath(), "utf8")
+    expect(raw).not.toContain("PRIVATE_T3_DATABASE_PATH")
+    const lines = raw.trim().split("\n").map((line) => JSON.parse(line)).filter((line) => line.type === "skip")
     expect(lines).toHaveLength(1)
-    expect(lines[0]).toMatchObject({ schemaVersion: 2, sessionID: "s", cwd: h.workspace })
+    expect(lines[0]).toEqual({ schemaVersion: 3, time: expect.any(String), type: "skip", reason: "t3-mode-unavailable" })
   })
 
   test("outside T3 the mode is never read and the review runs as configured", async () => {

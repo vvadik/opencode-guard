@@ -113,7 +113,7 @@ flowchart TD
 | 60 秒内没答完 | `Auto review: 60 秒内没给出结论` |
 | 调用报错（含取会话记录出错） | `Auto review: 调用出错（<报错，截短>）` |
 
-- **审查日志**：在 `$XDG_STATE_HOME/opencode-guard/reviews.jsonl`（默认 `~/.local/state/…`）追加 JSON，`schemaVersion: 2`。`type: "review"` 的 `outcome` 区分 `allow`、`deny`、`ask` 与各种失败原因；历史的 `block` 表示旧版转交用户，不是自动拒绝。`type: "permission"` 保存转交卡片后的最终答复、时间与附言，通过 `reviewID` 关联，直接拒绝没有这一行。`type: "skip"` 记下 T3 里读不到档位、因此没接管的会话与原因（见“T3 Code 里只在 Auto 档接管”）。统计审查只数 `review`，旧行没有 `type` 时照旧算审查。审查行包含会话与调用编号、目录、代码指纹、OpenCode 版本、规则与指令及范围指纹、各阶段耗时、实际调用次数、各轮提示词长度和状态、读取目标及耗时、格式纠正次数和截断数量。超时与出错也保留已发起的轮次和最后答复。不保存整份提示词，资源、路径及模型原话仍可能带命令中的敏感信息。写日志失败不影响审查。
+- **审查日志**：在 `$XDG_STATE_HOME/opencode-guard/reviews.jsonl`（默认 `~/.local/state/…`）追加 `schemaVersion: 3` 的 JSON。`review` 记录审查结果、动作类别、升级方式、代码指纹、各阶段与逐轮耗时、token 数量、模型调用次数、格式纠正和截断数量。查询记录仅包含种类、耗时和 token 数量。`permission` 通过同一个 `reviewID` 记录卡片决定和耗时。`skip` 只记录 T3 档位不可读。新记录不包含命令、路径、宿主 ID、模型配置、模型原话、错误文本或用户附言。追加前将 guard 自有目录和常规日志文件分别设为 `0700` 和 `0600`，历史行原样保留。写日志失败不影响审查、卡片消息或许可记忆。统计审查次数时计入 `review` 和旧版尚无 `type` 的审查条目。
 
 ### 跟沙箱模块怎么接
 
