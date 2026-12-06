@@ -40,7 +40,7 @@ describe("look", () => {
     writeFileSync(join(cwd, "token.pem"), "p")
     writeFileSync(join(cwd, "bin"), Buffer.from([1, 0, 2]))
     symlinkSync(join(home, ".secret", "key"), join(cwd, "link"))
-    return { home, cwd, options: { cwd, home, denyRead: ["~/.secret", "**/*.pem"] } }
+    return { home, cwd, options: { cwd, home, denyRead: ["~/.secret", join(cwd, "**/*.pem")] } }
   }
 
   test("reads a text file from the session's directory, numbered, in part when asked", () => {
@@ -63,6 +63,28 @@ describe("look", () => {
     expect(look({ kind: "list", path: "~/.secret" }, options)).toBe(no)
     expect(look({ kind: "read", path: "link" }, options)).toBe(no)
     expect(look({ kind: "read", path: "token.pem" }, options)).toBe(no)
+  })
+
+  test("uses the process cwd for relative deny rules and the workspace for relative lookups", () => {
+    const root = tempDir("read-rule-base")
+    const runtime = join(root, "runtime")
+    const workspace = join(root, "workspace")
+    mkdirSync(runtime)
+    mkdirSync(workspace)
+    const denied = join(runtime, "fixture.txt")
+    writeFileSync(denied, "read-denied fixture")
+    writeFileSync(join(workspace, "fixture.txt"), "workspace fixture")
+    symlinkSync(denied, join(workspace, "alias.txt"))
+    writeFileSync(join(runtime, "private1.txt"), "glob-denied fixture")
+    const options = { cwd: workspace, denyRead: ["fixture.txt", "private[1-2].txt"] }
+    const saved = process.cwd()
+    try {
+      process.chdir(runtime)
+      expect(look({ kind: "read", path: "fixture.txt" }, options)).toBe("1: workspace fixture")
+      for (const path of [denied, "alias.txt", join(runtime, "private1.txt")]) {
+        expect(look({ kind: "read", path }, options)).toBe("Not read: this path is kept unreadable.")
+      }
+    } finally { process.chdir(saved) }
   })
 
   test("does not read binary files or what is not there, and stops a long file at its line budget", () => {

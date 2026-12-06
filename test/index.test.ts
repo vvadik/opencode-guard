@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { join, relative } from "node:path"
 import { rememberPattern } from "../src/autoreview/memory.ts"
 import * as config from "../src/config.ts"
 import { setup } from "../src/index.ts"
@@ -254,7 +254,7 @@ describe("the two modules wired together", () => {
     writeFileSync(direct, "fixture denied instruction")
     writeFileSync(linked, "fixture denied linked instruction")
     symlinkSync(linked, join(project, "AGENTS.md"))
-    sandbox = { filesystem: { denyRead: [direct, closed] } }
+    sandbox = { filesystem: { denyRead: [relative(process.cwd(), direct), closed] } }
     const savedConfig = process.env.OPENCODE_CONFIG_DIR
     const savedHome = process.env.HOME
     process.env.OPENCODE_CONFIG_DIR = configDir

@@ -70,6 +70,8 @@ Only the session's own directory is writable as the workspace, not OpenCode's pr
 
 The runtime accepts filesystem paths as strings and treats `*`, `?`, `[` and `]` in those strings as glob syntax. If a workspace or a guard-generated protection contains one of these characters, the guard reports the path, blocks shell execution and disables the writable-path edit shortcut. Patterns explicitly configured in `sandbox.filesystem` keep their glob behavior.
 
+Seatbelt and the reviewer interpret relative `denyRead` rules from the OpenCode process's working directory. Relative reviewer lookup requests still start in the session workspace.
+
 To share that writable scope with `edit`, `write` and `patch`, set `sandbox.autoAllowEditInWritablePaths` to `true` in `opencode-guard.json` (default: `false`). Keep paths in `sandbox.filesystem.allowWrite` and `denyWrite`; no duplicate `edit` allowlist is needed. The plugin re-reads the setting for each request. When OpenCode would ask, it skips both the card and the review model only if every affected file resolves inside the effective writable scope, outside explicit and built-in write protections. A configured OpenCode `deny` still denies. Mixed patches, invalid settings, unresolved links, hard-linked files and paths outside the scope receive no writable-path shortcut. This is a permission shortcut; file tools do not run inside the OS sandbox.
 
 ```json

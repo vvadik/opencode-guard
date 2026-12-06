@@ -1,6 +1,7 @@
 import { closeSync, openSync, readdirSync, readSync, realpathSync, statSync } from "node:fs"
 import { homedir } from "node:os"
-import { isAbsolute, join, resolve, sep } from "node:path"
+import { isAbsolute, resolve } from "node:path"
+import { containsGlobChars, denyGlobRegex, isAtOrUnder, normalizePathForSandbox, removeTrailingGlobSuffix } from "@anthropic-ai/sandbox-runtime/dist/sandbox/sandbox-utils.js"
 
 /**
  * The reviewer's look at local files before it decides: it cannot call tools
@@ -59,7 +60,7 @@ export interface LookOptions {
   /** Where relative paths start: the session's directory. */
   readonly cwd: string
   readonly home?: string
-  /** Paths kept unreadable, written as sandbox settings write them (`~`, globs). */
+  /** Paths kept unreadable. The runtime anchors relative rules at the process cwd. */
   readonly denyRead: readonly string[]
   readonly process?: (pid: number) => string
 }
@@ -69,9 +70,10 @@ export const READ_BYTES = 256 * 1024
 export const READ_LINES = 400
 const LIST_ENTRIES = 200
 
-const expand = (path: string, options: LookOptions) => {
-  const home = options.home ?? homedir()
-  const full = path === "~" ? home : path.startsWith("~/") ? join(home, path.slice(2)) : path
+const expandHome = (path: string, home: string) => path === "~" ? home : path.startsWith("~/") ? home + path.slice(1) : path
+
+const expandLookup = (path: string, options: LookOptions) => {
+  const full = expandHome(path, options.home ?? homedir())
   return isAbsolute(full) ? resolve(full) : resolve(options.cwd, full)
 }
 
@@ -84,37 +86,23 @@ function real(path: string): string | undefined {
   }
 }
 
-/**
- * A deny glob as sandbox-runtime reads it (its globToRegex): `**\/` is any
- * number of directories, none included, `**` anything, `*` and `?` stop at
- * `/`; a match covers everything beneath it.
- */
-function denyGlob(pattern: string): RegExp {
-  const source = pattern
-    .replace(/[.^$+{}()|\\]/g, "\\$&")
-    .replace(/\*\*\//g, "\0GS\0")
-    .replace(/\*\*/g, "\0G\0")
-    .replace(/\*/g, "[^/]*")
-    .replace(/\?/g, "[^/]")
-    .replaceAll("\0GS\0", "(.*/)?")
-    .replaceAll("\0G\0", ".*")
-  return new RegExp(`^${source}(/.*)?$`)
-}
-
 /** True when `path` is kept unreadable: under a denied path, or matching a denied glob. */
 function denied(path: string, options: LookOptions): boolean {
   return options.denyRead.some((entry) => {
-    const target = expand(entry, options)
-    if (/[*?[\]]/.test(target)) return denyGlob(target).test(path)
+    const rule = removeTrailingGlobSuffix(entry)
+    const glob = containsGlobChars(rule)
+    const target = normalizePathForSandbox(options.home === undefined ? rule : expandHome(rule, options.home), { literal: !glob })
+    if (glob) return new RegExp(denyGlobRegex(target)).test(path)
     const resolved = real(target) ?? target
-    return path === resolved || path.startsWith(resolved.endsWith(sep) ? resolved : resolved + sep)
+    // Keep the reviewer's deny in force on either spelling of a literal path.
+    return isAtOrUnder(path, target) || isAtOrUnder(path, resolved)
   })
 }
 
 /** Check both spellings before returning the actual path the reviewer can open. */
 export function resolveReadablePath(requestPath: string, options: LookOptions): { path: string } | { reason: string } {
   // Denied as written and as resolved, before saying whether it is there.
-  const full = expand(requestPath, options)
+  const full = expandLookup(requestPath, options)
   const path = real(full)
   if (denied(full, options) || (path !== undefined && denied(path, options))) return { reason: "Not read: this path is kept unreadable." }
   return path === undefined ? { reason: "Not found." } : { path }

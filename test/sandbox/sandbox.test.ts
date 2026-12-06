@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test"
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { join } from "node:path"
+import { join, relative } from "node:path"
+import { look } from "../../src/autoreview/look.ts"
 import { systemDenials } from "../../src/sandbox/denials.ts"
 import { shellQuote } from "../../src/sandbox/guard.ts"
 import { writableEdits } from "../../src/sandbox/paths.ts"
@@ -120,6 +121,27 @@ describe("sandboxSection", () => {
 const nested = Bun.spawnSync(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true"]).exitCode !== 0
 
 describe.skipIf(nested)("wrapCommand (real sandbox)", () => {
+  test("Seatbelt and the reviewer anchor a relative read deny at the host process cwd", async () => {
+    const root = tempDir("relative-read-rule")
+    const workspace = join(root, "workspace")
+    const closed = join(root, "rules", "closed")
+    mkdirSync(workspace)
+    mkdirSync(closed, { recursive: true })
+    const blocked = join(closed, "fixture.txt")
+    writeFileSync(blocked, "blocked fixture")
+    writeFileSync(join(workspace, "fixture.txt"), "workspace fixture")
+    symlinkSync(blocked, join(workspace, "alias.txt"))
+    const config = sandboxConfig({ filesystem: { denyRead: [relative(process.cwd(), closed) + "/**"] } }, workspace)
+    const lookup = { cwd: workspace, denyRead: config.filesystem.denyRead }
+    expect(look({ kind: "read", path: "fixture.txt" }, lookup)).toBe("1: workspace fixture")
+    expect(look({ kind: "read", path: "alias.txt" }, lookup)).toBe("Not read: this path is kept unreadable.")
+    const wrapped = await wrapCommand("/bin/cat fixture.txt; /bin/cat alias.txt", "/bin/zsh", config, `relative-read-${process.pid}`)
+    const proc = Bun.spawnSync(["/bin/sh", "-c", wrapped], { cwd: workspace })
+    expect(proc.stdout.toString()).toBe("workspace fixture")
+    expect(proc.stderr.toString()).toMatch(/operation not permitted/i)
+    expect(proc.exitCode).not.toBe(0)
+  })
+
   test("enforces the physical protections and user's glob rules with the same writable scope as the edit shortcut", async () => {
     const root = tempDir("literal-seatbelt")
     const workspace = join(root, "workspace")
