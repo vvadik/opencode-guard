@@ -27,7 +27,7 @@
     "@opentui/core": "0.8.4",
     "@opentui/solid": "0.8.4",
     "bun-types": "^1.4.3",
-    "solid-js": "1.9.15",
+    "solid-js": "1.9.20",
     "typescript": "^7.0.2",
     "@opencode/plugin": "2.3.2",
     "effect": "4.1.0"
@@ -51,6 +51,8 @@
     "effect": "^4.1.0"
   },
   "overrides": {
-    "babel-preset-solid": "1.9.15"
+    "babel-preset-solid": "1.9.15",
+    "cross-spawn": "7.1.1",
+    "ws": "8.23.1"
   }
 }
