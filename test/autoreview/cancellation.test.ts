@@ -13,7 +13,8 @@ test("the actual plugin entry interrupts the host Effect, even though the Promis
   spies.push(spyOn(config, "readConfigFile").mockImplementation(() => ({ sandbox: {}, autoReview: { enabled: true, model: "p/m", policy: ["read only"] } })), spyOn(review, "withTimeout").mockImplementation((run) => timeout(run, 20)))
   let interrupted = false
   let started = false
-  let evaluate!: (event: unknown) => Effect.Effect<void>
+  let prompt = ""
+  const evaluations: Array<(event: unknown) => Effect.Effect<void>> = []
   const registration = Effect.succeed({ dispose: Effect.void })
   const asked = Promise.withResolvers<any>()
   const unused: any = new Proxy(() => {}, { get: () => unused, apply: () => { throw new Error("Unexpected host operation") } })
@@ -23,20 +24,28 @@ test("the actual plugin entry interrupts the host Effect, even though the Promis
     options: {},
     shell: { hook: () => registration },
     tool: { hook: () => registration, transform: (callback: (editor: unknown) => void) => Effect.sync(() => { callback({ update: () => {} }); return { dispose: Effect.void } }) },
-    permission: { hook: (_: string, callback: typeof evaluate) => Effect.sync(() => { evaluate = callback; return { dispose: Effect.void } }), assert: (input: unknown) => Effect.sync(() => { asked.resolve(input) }) },
+    permission: { hook: (_: string, callback: (event: unknown) => Effect.Effect<void>) => Effect.sync(() => { evaluations.push(callback); return { dispose: Effect.void } }), assert: (input: unknown) => Effect.sync(() => { asked.resolve(input) }) },
     event: { subscribe: () => Stream.fromAsyncIterable((async function* () {
       const request = await asked.promise
       yield { id: "evt_asked", created: Date.now(), type: "permission.asked", data: { ...request, id: "per_cancel" } }
       yield { id: "evt_replied", created: Date.now(), type: "permission.replied", data: { sessionID: request.sessionID, requestID: "per_cancel", reply: "once" } }
     })(), (error) => error) },
     storage: { scan: () => Effect.succeed({ entries: [] }) },
-    session: new Proxy({ context: () => Effect.succeed([{ type: "user", text: "read" }]) }, { get: (target, name) => name in target ? target[name as keyof typeof target] : unused }),
-    generate: { text: () => Effect.sync(() => { started = true }).pipe(Effect.andThen(Effect.never), Effect.onInterrupt(() => Effect.sync(() => { interrupted = true }))) },
+    session: new Proxy({
+      get: ({ sessionID }: { sessionID: string }) => Effect.succeed({ id: sessionID, parentID: "ses_parent" }),
+      context: () => Effect.succeed([{ type: "user", text: "read" }]),
+    }, { get: (target, name) => name in target ? target[name as keyof typeof target] : unused }),
+    generate: { text: (input: { prompt: string }) => Effect.sync(() => {
+      started = true
+      prompt = input.prompt
+    }).pipe(Effect.andThen(Effect.never), Effect.onInterrupt(() => Effect.sync(() => { interrupted = true }))) },
   }, { get: (target, name) => name in target ? target[name as keyof typeof target] : unused })
   await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
     yield* plugin.effect(host)
-    yield* evaluate({ sessionID: "ses_test_cancellation", action: "edit", resources: ["/outside"], effect: "ask" })
+    const event = { sessionID: "ses_test_cancellation", action: "edit", resources: ["/outside"], effect: "ask" }
+    for (const evaluate of evaluations) yield* evaluate(event)
   })))
   expect(started).toBe(true)
+  expect(prompt).toContain('{"child_prompt":"read"}')
   expect(interrupted).toBe(true)
 })

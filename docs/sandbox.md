@@ -1,10 +1,12 @@
 # 沙箱模块
 
-一句话：OpenCode 2 没有系统沙箱，这个模块把 OpenCode 的每条 shell 命令套进 Claude Code 的沙箱库（`@anthropic-ai/sandbox-runtime`）里跑。沙箱挡下的命令，代理可以带上 `unsandboxed: true` 和一句说明再跑一次，模块先发许可请求，允许了才在沙箱外跑；可选地让文件编辑共用沙箱的可写名单，符合范围的请求直接免审。代码在 `src/sandbox/`。这个模块不 import 自动审查模块（`docs/autoreview.md`），也不管谁来回答它发的请求。
+一句话：这个模块在 macOS 上用 Claude Code 的沙箱库（`@anthropic-ai/sandbox-runtime`）运行 OpenCode 的直接 `shell` 工具调用。沙箱挡下的命令，代理可以带上 `unsandboxed: true` 和一句说明再跑一次，模块先发许可请求，允许了才在沙箱外跑；可选地让文件编辑共用沙箱的可写名单，符合范围的请求直接免审。代码在 `src/sandbox/`。这个模块不 import 自动审查模块（`docs/autoreview.md`），也不管谁来回答它发的请求。
 
 ## 架构与逻辑
 
 ### 共用可写范围的验收依据
+
+以下是 2026-11-07 的验收记录。现行规则见下文“共用写权限”。
 
 - 2026-11-07，用户原话：“接入，或者是有什么方法共用一份吗，加一个配置项用来让sandbox的可写路径引用edit许可？”目标是只维护一份可写范围，使已放行临时目录的文件编辑不再逐次经过模型审查；仍只改 guard。
 - 已核实：`edit/write/patch` 共用 `edit` 许可，规则按最后匹配覆盖，包含继承的全局 `* → allow`；沙箱使用显式可写名单，拒写项优先。两种规则不能直接收集所有 allow 项互相转换。
@@ -15,8 +17,8 @@
 ### 根本需求
 
 - 哪里都能读。
-- 会话目录与写入名单里随便改，不问你；名单包含工具、缓存与临时目录。开启共用写权限后，编辑工具也引用同一份名单。
-- 名单以外的写入要经你许可；网络全部放行。
+- 会话目录与显式可写名单内的写入仍受 `denyWrite` 与 guard 的强制保护约束。开启共用写权限后，原本需要询问的文件编辑也可引用这份名单。
+- 需要出沙箱的写入走许可流程。外部网络默认关闭，可按域名放行，也可通过 `sandbox.network.unrestricted: true` 显式解除网络限制。
 - 放行按类别给（目录、系统能力），不按单条命令打补丁：OpenCode 的许可规则只按命令文本匹配，写法一变就失效，所以要真沙箱。
 
 ### 组成
@@ -36,9 +38,9 @@ flowchart TD
   CARD -->|允许一次| TOK[escape.ts<br/>命令上方加一行<br/>一次性令牌]
   ESC -->|没带：删掉两个参数| O2
   TOK --> O2([OpenCode 解码入参，<br/>准备起进程])
-  O2 -->|③ create.before 钩子| GRD[guard.ts<br/>带着没用过的令牌吗]
-  GRD -->|带着：去掉令牌行| FREE([OpenCode 起真 shell，<br/>命令在沙箱外跑])
-  GRD -->|没带| SBX[sandbox.ts + paths.ts<br/>sandbox 段 + 会话目录<br/>+ 受保护的路径]
+  O2 -->|③ create.before 钩子| GRD[guard.ts<br/>批准与启动参数一致吗]
+  GRD -->|一致：去掉令牌行| FREE([启动器复核实际目录，<br/>再在沙箱外启动 shell])
+  GRD -->|无批准或参数不符| SBX[sandbox.ts + paths.ts<br/>sandbox 段 + 会话目录<br/>+ 受保护的路径]
   CFG[(opencode-guard.json<br/>sandbox 段，每条命令重读)] --> SBX
   SBX --> LIB[(sandbox-runtime<br/>生成 Seatbelt 配置，<br/>包好命令)]
   LIB -->|④ 包好的命令放进环境变量，<br/>shell 换成包装脚本| WRAP([OpenCode 起<br/>bin/sandboxed-shell])
@@ -58,17 +60,17 @@ flowchart TD
 | 做法 | 为什么 |
 |---|---|
 | 换掉跑命令的 shell（换成随插件带的包装脚本 `bin/sandboxed-shell`），不改命令文本 | OpenCode 起命令固定是 `[shell, "-c", command]`，只能改这两样；它自己的许可判定、后台任务的标题、跑完后通知代理的消息都用改过的命令，改命令文本就会到处露出一大段 `sandbox-exec -p '…'`。包好的命令经环境变量交给包装脚本；系统里没有现成能接 `-c` 又能这样跑的程序 |
-| 可写的只有会话目录，不取 OpenCode 的“项目目录” | 项目目录是所在 git 仓库的根，会话开在家目录仓库里时就是整个家目录 |
-| Claude 在设置之外加的保护照加，另把会话目录里的 `.opencode/`、`opencode.json(c)` 设为只读 | 项目插件下次开会话就会跑，能换掉沙箱 |
-| 不写 `allowedDomains` 就不限网络、不起代理（作者定：网络全放） | 写了就走库的代理，SSH、裸 TCP 连不上 |
+| 默认加入可写范围的是会话目录，额外路径由 `allowWrite` 配置 | OpenCode 的项目目录是所在 git 仓库的根，会话开在家目录仓库里时就是整个家目录 |
+| 保留 Claude 的附加保护，并为 OpenCode 的项目及全局配置设置强制拒写。配置符号链接的原名和已解析的目标都受保护 | 强制拒写优先于沙箱可写名单及宿主对文件编辑的 `allow`。项目插件可在之后的会话中运行 |
+| 外部网络默认关闭，省略 `allowedDomains` 等同于空名单 `[]` | 受限模式下，直接连接被阻止，托管代理只允许名单内的域名，`deniedDomains` 优先。设置 `network.unrestricted: true` 后，命令可直接联网，无需经过托管代理 |
 | 沙箱套不上（配置读不了、库报错）就拒绝执行 | 不悄悄放行 |
 | 出沙箱用 shell 自己的参数，不另设工具（作者定） | 跟 Claude 的 `dangerouslyDisableSandbox`、Codex 的 `require_escalated` 一样；参数说明里写清沙箱的范围，因为 OpenCode 每次请求都重设 shell 的工具说明 |
 | 在 `execute.before` 里自己发许可请求，不靠 shell 自己的判定 | shell 拆不出子命令时根本不判定，那样的命令会不问就出沙箱 |
-| 请求以动作 `shell` 发，资源照 OpenCode 自己的 shell 工具拆（作者定）：调 `@opencode/core` 的 `ShellParse.scan`，版本钉成本机 OpenCode 的；按 OpenCode 的渠道选 tree-sitter 或纯 TS 扫描器；拆不出或解析失败时整条命令算一条 | 卡片与审查看到的子命令跟 OpenCode 自己问时一样；插件调不到 OpenCode 进程里的那份，只能装同版本的包；OpenCode 拆出零条时不问，出沙箱却一律要问 |
+| 请求以动作 `shell` 发，资源用固定版本 `@opencode/core` 2.3.2 的 `ShellParse.scan` 拆分。按 OpenCode 的渠道选 tree-sitter 或纯 TS 扫描器，拆不出或解析失败时整条命令算一条 | 以 OpenCode 2.3.2 的直接 shell 工具为解析基线。OpenCode 拆出零条时不问，出沙箱却一律要问 |
 | 一律问，不带 `save`（作者定） | 规则与“完全访问”都跳不过；卡片上没有“始终允许” |
-| OpenCode 自己对 shell 调用的判定，判为“问”时由模块改成放行（`autoAllowBashIfSandboxed`，没写算开；`deny` 不动） | 命令要么在沙箱里跑，要么带着出沙箱请求已经批过的令牌，再问一次没有意义。不靠 `opencode.json` 的 `*: allow`：客户端会往会话上写规则（MonoCode 每档都写 `*: ask`），OpenCode 取最后匹配的规则、会话规则排在配置之后，配置里的放行就被盖掉，每条命令都要等审查。放行在 `evaluate` 钩子里做，自动审查排在后面，看不到这些请求 |
-| 令牌就是通行证：随机、只能用一次，不认命令原文，也不认目录 | `create.before` 拿不到是哪次调用，只能靠命令自己带记号；后面的插件会改写命令（rtk 把 `ls` 改成 `rtk ls`）；令牌只出现在这次调用的入参里，代理与会话记录都看不到，再比别的挡不住什么 |
-| 发过的令牌记在进程级（`globalThis`），不记在插件实例里 | OpenCode 热重载插件时调用可能正在途中：旧实例在 `execute.before` 发的令牌，由新实例的 `create.before` 来收，记在实例里就对不上，命令带着令牌行落回沙箱 |
+| OpenCode 自己对 shell 调用的判定，判为“问”时可用快捷许可（`autoAllowBashIfSandboxed`，没写算开；`deny` 不动） | 模块核对原生 shell 请求的调用标识、资源、启动时选用的沙箱包装器及其命令内容。一致时放行。无法核对时保留原有许可和审查流程。出沙箱时，只有调用标识、已核验的启动参数和资源都一致才复用批准。放行在 `evaluate` 钩子里做，自动审查排在后面。 |
+| 随机令牌一次有效，并与完整命令、实际目录和超时值绑定 | 钩子消耗令牌并核对启动参数。启动器在子进程里再次检查实际目录，钩子之后的启动参数变更会导致拒绝执行 |
+| 批准放在进程级（`globalThis`），调用结束清理，未使用的批准一分钟后过期 | OpenCode 热重载插件时，新实例仍能核验旧实例发出的批准 |
 | 直接拒绝时原样抛出 OpenCode 的错误 | OpenCode 靠这个错误对象结束代理的这一步，跟它自己的卡片一样 |
 | 被拦后在输出后附上 `<sandbox_violations>`，只附系统日志里真记下的拒绝，再加一句怎样出沙箱（照 Claude） | 代理只看报错猜不出是不是沙箱挡的；按报错文字猜会误判。参数说明另写清哪些算沙箱挡的、该直接带 `unsandboxed` 重跑，跟任务无关的东西被挡就告诉用户、别重跑 |
 | 插件自己起 `log stream` 读拒绝，不用 sandbox-runtime 自带的记录 | 库每块输出只取第一条拒绝；机器忙时几条挤在一块，每个 shell 起来都会撞上的 `sysctl-read` 挤掉真正有用的那条（0.0.81 仍如此）。自己逐行读就不漏，也不靠库第一次 `initialize`，热重载即生效 |
@@ -78,10 +80,10 @@ flowchart TD
 ### 共用写权限
 
 - `sandbox.autoAllowEditInWritablePaths` 默认关闭，只有布尔值 `true` 开启。它让 `edit/write/patch` 的 `edit` 请求复用 `sandboxConfig()` 得出的会话目录、`allowWrite` 与 `denyWrite`；路径名单只有一份，每次请求重读。
-- 在已有的沙箱 `permission.evaluate` 钩子里处理，位置在自动审查之前。只把满足条件的 `ask` 改成 `allow`，因此不调审查模型、不弹卡。原有 `allow`、`deny` 不变；自动审查关闭时也可独立使用。
-- `paths.ts` 用已钉版本的 sandbox-runtime 的路径展开、通配符编译与 macOS 内置拒写项。新文件先解析最长的已存在父路径；不先折叠可能跨符号链接的 `..`。拒写同时核对路径写法和真实目标，优先于可写项；拒写匹配保守地忽略大小写。硬链接、悬空或循环链接、非普通文件、无法核实的路径与无效配置均不自动放行。
-- 一个补丁的全部资源都需通过；任何范围外或受保护的目标都保留原判定。只取明确配置的可写路径与会话目录，不把库为运行命令额外开放的设备与系统路径纳入免审。
-- 这层判断不能给文件工具施加系统沙箱，也不能消除检查路径与实际写入之间的竞态；它只负责在当前可核实的范围内免审。现有宿主明确放行的操作仍遵循宿主决定。
+- 沙箱的第一个 `permission.evaluate` 钩子在自动审查前。它根据实际工具参数核对全部目标，包括补丁中的移动源和目的地。OpenCode 的 `deny` 继续生效。受保护或无法核实的目标即使遇到宿主 `allow` 也会被拒绝，此检查在免审开关的两种状态下都生效。只有全部目标符合可写范围的 `ask` 才能免审。免审范围来自会话目录和显式配置的可写路径。
+- `paths.ts` 使用已钉版本的 sandbox-runtime 的路径展开、通配符编译和 macOS 内置拒写项。未创建的目标按最近的已存在父目录解析。拒写同时检查路径写法和实际目标，匹配时保守地忽略大小写。
+- 许可评估开始时记录全部目标的设备号、inode 和解析路径。目标不存在时记录最近的已存在父目录及剩余路径。guard 的最后一个许可钩子在模型或代发卡片给出答复后再次核对这些记录和受保护路径。目标变化会终止调用。该检查不比较同一 inode 的文件内容。
+- 文件工具在系统沙箱外运行。OpenCode 的原生卡片在许可钩子结束后等待答复。许可钩子返回后，宿主仍按路径执行写入、删除或移动。要消除这个窗口，宿主必须用已核验的文件和目录句柄执行对应修改。
 
 ### 对外的接口
 
@@ -92,8 +94,9 @@ flowchart TD
 
 - 装成目录插件 `~/.config/opencode/plugins/opencode-guard/`：`index.ts` 转发到 `src/index.ts`（服务端），`tui.tsx` 转发到 `src/tui.tsx`（终端界面）。终端界面的 `solid-js`、`@opentui/*`、`@opencode/theme` 由 OpenCode 运行时提供，仓库里装同版本只为类型检查。
 - `~/.config/opencode/opencode-guard.json` 的 `sandbox` 段：写法同 Claude 设置里的 `sandbox`，每条命令前重读，改了即生效。模块不读 Claude 的设置。这个文件不在沙箱的可写范围里。模块识别 `autoAllowBashIfSandboxed`（写 `false` 时 shell 调用问不问交回 OpenCode 的规则），另有自己的 `autoAllowEditInWritablePaths`，详见“共用写权限”；`enabled` 不认，沙箱总是开着。
+- `sandbox.network.unrestricted` 接受布尔值，只有 `true` 解除网络限制。启用时须省略 `allowedDomains` 和 `deniedDomains`，即使名单为空也不能同时配置。外部 `httpProxyPort` 和 `socksProxyPort` 配置会被拒绝。
 - 测试在 `test/sandbox/`；端到端要在沙箱外起 `opencode serve`（Seatbelt 不能嵌套）。
-- `@opencode/plugin` 与 `@opencode/core` 钉在本机 OpenCode 的版本（2.1.2），升级 OpenCode 时一起改；`@opencode/core` 连依赖约 350 MB，第一次出沙箱时才载入（约 60 MB 内存）；sandbox-runtime 钉在 `0.0.78`。
+- 支持 macOS 上的 OpenCode 2.3.2 及以上版本。验证基线是 OpenCode 2.3.2，`@opencode/plugin` 与 `@opencode/core` 的开发和测试版本均固定为 `2.3.2`，sandbox-runtime 固定为 `0.0.78`。本文所述 shell 行为以 `experimental.full_codemode: false` 时的直接 `shell` 工具为准。
 - 被拦记录来自系统日志：每个 OpenCode 进程有一个 `/bin/sh` 套着的 `log stream` 子进程，随 OpenCode 退出。
 
 ### 终端界面
@@ -103,7 +106,7 @@ flowchart TD
 ### 风险
 
 - 出沙箱依赖 OpenCode shell 工具的几处细节：参数格式（Effect 的 `mapFields`）、“先 `execute.before` 后解码”、“先 `create.before` 后解析目录”。它们变了，出沙箱会失效，但命令照样在沙箱里跑，不会越权。
-- 改文件工具不在系统沙箱里。共用写权限只处理原本需要询问的请求：如果 OpenCode 原本就允许修改 `.git/hooks`、`.opencode/` 等路径，仍不由这层拦截。MCP 工具与插件进程也不在沙箱里。
+- 文件工具在 Seatbelt 之外执行。guard 的强制拒写检查仍覆盖 `.git/hooks`、`.opencode/` 等受保护路径，宿主的 `allow` 同样受该检查约束。用户配置的 `denyWrite` 约束沙箱写入及文件编辑免审范围。MCP 工具与插件进程也在这层系统沙箱之外运行。
 - sandbox-runtime 是研究预览，OpenCode 2 的插件接口也还会变，升级任一边都要重跑测试。
 - 拆命令跟 OpenCode 有两处对不上：插件拿不到 OpenCode 的实验配置 `experimental.portable_shell_scanner`，只按渠道选解析器；shell 工具实际用哪个 shell 要到解码后才知道，插件拿 `$SHELL` 代替（只影响 PowerShell 与否）。
 - 被拦记录依赖 sandbox-runtime 给命令打的日志标记（`CMD64_<编号的 base64>_END_…_SBX`，跟在拒绝那一行后面）。格式变了只是不再附记录，命令照常跑。`ps` 这类 setuid 程序被拒不进 Seatbelt 日志，只能靠参数说明里写的迹象认。

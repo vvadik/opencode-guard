@@ -1,4 +1,7 @@
-import { SandboxManager, SandboxRuntimeConfigSchema, type SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime"
+import type { SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime"
+import { SandboxRuntimeConfigSchema } from "@anthropic-ai/sandbox-runtime/dist/sandbox/sandbox-config.js"
+import { SandboxManager } from "@anthropic-ai/sandbox-runtime/dist/sandbox/sandbox-manager.js"
+import { containsGlobChars, normalizePathForSandbox } from "@anthropic-ai/sandbox-runtime/dist/sandbox/sandbox-utils.js"
 import { claudeUnreadable, protectedPaths } from "./paths.ts"
 
 /**
@@ -17,7 +20,7 @@ export function sandboxSection(sandbox: unknown): SandboxSection {
   return sandbox as SandboxSection
 }
 
-/** Whether a command that runs sandboxed goes ahead without asking; on unless the section turns it off, as in Claude Code. */
+/** Whether a validated sandbox configuration allows sandboxed commands without asking. */
 export function autoAllowsSandboxed(sandbox: SandboxSection): boolean {
   return sandbox.autoAllowBashIfSandboxed !== false
 }
@@ -29,12 +32,23 @@ function runtimeKeys(): Set<string> {
   return new Set(Object.keys(schema.shape))
 }
 
+/** The runtime accepts only strings and treats these characters as glob syntax. */
+function literalSandboxPath(path: string): string {
+  if (containsGlobChars(path)) {
+    throw new Error(`sandbox-runtime cannot represent ${JSON.stringify(path)} as a literal filesystem path. Use workspace and guard paths without *, ?, [ or ].`)
+  }
+  return path
+}
+
 /**
  * The sandbox section, plus what belongs to this OpenCode session: its
  * directory is writable and OpenCode's project config in it is not (a project
  * plugin there would run in later sessions and could replace the sandbox).
  */
 export function sandboxConfig(sandbox: SandboxSection, workspace: string): SandboxRuntimeConfig {
+  if (Object.hasOwn(sandbox, "autoAllowBashIfSandboxed") && typeof sandbox.autoAllowBashIfSandboxed !== "boolean") {
+    throw new Error("sandbox.autoAllowBashIfSandboxed must be a boolean")
+  }
   const keys = runtimeKeys()
   const shared = Object.fromEntries(Object.entries(sandbox).filter(([key]) => keys.has(key) && key !== "network" && key !== "filesystem"))
   for (const [name, section, lists] of [
@@ -55,14 +69,16 @@ export function sandboxConfig(sandbox: SandboxSection, workspace: string): Sandb
   if ("httpProxyPort" in network || "socksProxyPort" in network) throw new Error("sandbox.network does not accept external proxy ports")
   if (unrestricted !== undefined && typeof unrestricted !== "boolean") throw new Error("sandbox.network.unrestricted must be a boolean")
   if (unrestricted && ("allowedDomains" in network || "deniedDomains" in network)) throw new Error("sandbox.network.unrestricted cannot be combined with domain rules")
+  // Keep the runtime's restriction on resolving write roots through symlinks.
+  const writableWorkspace = literalSandboxPath(normalizePathForSandbox(workspace, { literal: true }))
   const config = SandboxRuntimeConfigSchema.parse({
     ...shared,
     network: { allowedDomains: [], deniedDomains: [], ...network, strictAllowlist: true },
     filesystem: {
       allowRead: fs.allowRead ?? [],
-      denyRead: [...(fs.denyRead ?? []), ...claudeUnreadable()],
-      allowWrite: [...(fs.allowWrite ?? []), workspace],
-      denyWrite: [...(fs.denyWrite ?? []), ...protectedPaths(workspace)],
+      denyRead: [...(fs.denyRead ?? []), ...claudeUnreadable().map(literalSandboxPath)],
+      allowWrite: [...(fs.allowWrite ?? []), writableWorkspace],
+      denyWrite: [...(fs.denyWrite ?? []), ...protectedPaths(workspace, writableWorkspace).map(literalSandboxPath)],
     },
   })
   // Without allowedDomains sandbox-runtime leaves the network unrestricted, with

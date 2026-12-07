@@ -2,6 +2,10 @@ import { afterAll } from "bun:test"
 import { mkdtempSync, realpathSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { sandboxRuntimePatch } from "../scripts/sandbox-runtime.ts"
+
+// Use the same manager patch as the packaged server without editing node_modules.
+Bun.plugin(sandboxRuntimePatch())
 
 const made: string[] = []
 // Preloaded (bunfig.toml), so this runs once after every test file.

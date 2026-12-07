@@ -1,15 +1,19 @@
 import { randomUUID } from "node:crypto"
 import type { Plugin } from "@opencode/plugin"
+import type { PermissionEvaluation } from "@opencode/plugin/promise/permission"
+import type { Session } from "@opencode/schema/session"
+import type { ShellReview } from "../sandbox/escape.ts"
 import { atPath, type AutoReviewConfig, type ModelRef, loadAutoReview, readEscalationMode } from "./config.ts"
 import { words } from "./i18n.ts"
-import { fingerprint, logReview, reviewRevision } from "./log.ts"
-import { look } from "./look.ts"
-import { isRememberPattern, memoryPrefix, rememberedPermissions, rememberPattern } from "./memory.ts"
+import { logReview, type PermissionDecision, type ReviewStats } from "./log.ts"
+import { look, readDenied, type ReadRule } from "./look.ts"
+import { isRememberPattern, memoryPrefix, rememberedPermissions, rememberPattern, STAND_IN } from "./memory.ts"
 import { Processes } from "./processes.ts"
 import { type T3ThreadMode, t3ThreadMode } from "./t3.ts"
 import {
   actionLine,
   instructions,
+  type Instruction,
   LOOK_ROUNDS,
   type Outcome,
   REVIEW_TIMEOUT_MS,
@@ -43,19 +47,21 @@ export interface AutoReviewOptions {
   readonly workspace: string
   /** The `autoReview` section of the plugin's config, read on every request so edits apply at once. */
   readonly section: () => unknown
-  /** Paths the reviewer must not read, since what it reads goes to its model's provider; throws when unknown. */
-  readonly unreadable?: () => readonly string[]
+  /** Paths the reviewer must not read. If absent or throwing, file access is unavailable. */
+  readonly unreadable?: () => readonly ReadRule[]
+  /** The bound edit's request and physical paths, while its targets still match the preview. */
+  readonly editPreviewPaths?: (event: PermissionEvaluation) => readonly string[] | undefined
   /** The runtime's filesystem settings, as facts rather than additional permission. */
   readonly writeScope?: () => WriteScope
+  readonly shellReview?: (event: PermissionEvaluation) => ShellReview | undefined
   /** Effect-backed generation, since OpenCode's Promise adapter ignores request cancellation. */
   readonly generate?: (input: { prompt: string; model: ModelRef }, signal: AbortSignal) => Promise<{ text: string }>
   readonly context?: (sessionID: string, signal: AbortSignal) => Promise<readonly unknown[]>
+  readonly sessionInfo?: (sessionID: string, signal: AbortSignal) => Promise<Pick<Session.Info, "id" | "parentID" | "fork">>
   /** How T3's thread mode is read; tests replace T3's state database. */
   readonly t3Mode?: (sessionID: string) => T3ThreadMode | Promise<T3ThreadMode>
 }
 
-/** The key in the details of the prompt this module raises, which marks it as its own. */
-const STAND_IN = "opencode-guard.stand-in"
 /** The card's review line: the feature's own name, then the review's reason in the chat's language. */
 const REVIEW = "Auto review: "
 /** T3 Code names the MCP server it adds for a thread `t3-code-<thread>`. */
@@ -146,18 +152,22 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
    * so it cannot pin a session to the wrong host.
    */
   const t3Hosts = new Map<string, boolean>()
-  async function isT3(sessionID: string): Promise<boolean> {
+  async function isT3(sessionID: string, checkDeadline: () => void): Promise<boolean> {
     const known = t3Hosts.get(sessionID)
     if (known !== undefined) return known
+    let found: boolean
     try {
       const listed = await ctx.mcp?.list({ location: { directory: workspace } })
-      const found = listed?.data.some((server) => server.name.startsWith(T3_MCP_PREFIX)) ?? false
-      t3Hosts.set(sessionID, found)
-      return found
+      checkDeadline()
+      found = listed?.data.some((server) => server.name.startsWith(T3_MCP_PREFIX)) ?? false
     } catch {
       // Unknown host: leave the card as OpenCode draws it.
+      checkDeadline()
       return false
     }
+    checkDeadline()
+    t3Hosts.set(sessionID, found)
+    return found
   }
 
   /** Sessions already logged as having no readable T3 mode: one line per session. */
@@ -171,76 +181,135 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
    * logged once per session. The mode is read on every request, so a switch
    * applies to the next one; outside T3 nothing changes.
    */
-  async function leavesToT3(sessionID: string): Promise<boolean> {
-    if (!(await isT3(sessionID))) return false
-    const read = options.t3Mode ? await options.t3Mode(sessionID) : await t3ThreadMode(sessionID)
+  async function leavesToT3(sessionID: string, checkDeadline: () => void): Promise<boolean> {
+    const read = options.t3Mode ? await options.t3Mode(sessionID) : await t3ThreadMode(sessionID, process.env, checkDeadline)
+    checkDeadline()
     if ("mode" in read) return read.mode !== "auto"
     if (!modeUnknown.has(sessionID)) {
       modeUnknown.add(sessionID)
-      logReview({ schemaVersion: 2, type: "skip", time: new Date().toISOString(), sessionID, cwd: workspace, reason: read.unknown })
+      logReview({ type: "skip", time: new Date().toISOString() })
     }
     return true
   }
 
-  /** How the review ended; a failure or a timeout is an outcome too, never an error. */
-  async function review(
-    event: { readonly sessionID: string; readonly action: string; readonly resources: readonly string[]; readonly metadata?: Record<string, unknown>; readonly source?: { readonly id: string } },
-    config: AutoReviewConfig,
-  ) {
+  function canShareEditPreview(event: PermissionEvaluation): boolean {
+    try {
+      const denyRead = options.unreadable?.()
+      const paths = options.editPreviewPaths?.(event)
+      return denyRead !== undefined && !!paths?.length && paths.every((path) => !readDenied(path, { denyRead }))
+    } catch {
+      return false
+    }
+  }
+
+  /** Automatic decision under one deadline. A timely T3 handoff needs no verdict. */
+  async function review(event: PermissionEvaluation, config: AutoReviewConfig | Error, timeoutMs: number) {
+    // OpenCode also uses edit for resource-only checks such as worktree_remove.
+    const editHasMetadata = event.action === "edit" && event.metadata !== undefined
     const progress = reviewProgress()
-    const stats = { phase: "context", contextMs: 0, prepareMs: 0, promptTokens: 0, omitted: 0, truncated: 0, instructionsHash: "", scopeHash: "" }
+    const stats: ReviewStats = { phase: "host", contextMs: 0, prepareMs: 0, promptTokens: 0, omitted: 0, truncated: 0 }
     let sandboxViolationsCount = 0
     let phaseStarted = Date.now()
+    let t3 = false
+    let action: string | undefined
+    let showEditPreview = false
     let result: Review
     try {
-      result = (await withTimeout(async (signal) => {
-      // The call is already in the session's messages; it goes last, as the action.
-      let started = Date.now()
-      const messages = options.context ? await options.context(event.sessionID, signal) : await ctx.session.context({ sessionID: event.sessionID }, { signal }) as readonly unknown[]
-      const permissions = await rememberedPermissions(ctx.storage, event.sessionID, signal)
-      signal.throwIfAborted()
-      stats.contextMs = Date.now() - started
-      stats.phase = "prepare"
-      phaseStarted = Date.now()
-      started = Date.now()
-      let writeScope: WriteScope | undefined
-      try { writeScope = options.writeScope?.() } catch { /* Unknown settings are reported as unavailable. */ }
-      const given = instructions(workspace)
-      stats.instructionsHash = fingerprint(given.join("\n"))
-      stats.scopeHash = fingerprint(JSON.stringify(writeScope ?? null))
-      const entries = transcriptEntries(messages, event.source?.id, config.answerSource, config.toolAnswers, config.messageAnswers)
-      sandboxViolationsCount = entries.reduce((count, entry) => count + (entry.sandboxViolationsCount ?? 0), 0)
-      const prompt = reviewPrompt({
-        policy: config.policy,
-        cwd: workspace,
-        instructions: given,
-        transcript: renderTranscript(entries, stats),
-        action: actionLine({ action: event.action, resources: event.resources, ...(event.metadata && { metadata: event.metadata }) }),
-        ...(writeScope && { writeScope }),
-        processes: processes.forSession(event.sessionID),
-        permissions,
-      })
-      stats.prepareMs = Date.now() - started
-      stats.promptTokens = approxTokens(prompt)
-      stats.phase = "model"
-      // The reviewer reads nothing when the unreadable paths are unknown.
-      const lookAt = (lookup: Parameters<typeof look>[0]) => {
+      const completed = await withTimeout(async (signal, checkDeadline): Promise<Review | false> => {
+        const shell = options.shellReview?.(event)
+        action = actionLine(event, shell)
+        checkDeadline()
+        t3 = await isT3(event.sessionID, checkDeadline)
+        checkDeadline()
+        if (t3 && await leavesToT3(event.sessionID, checkDeadline)) return false
+        checkDeadline()
+        if (editHasMetadata && !canShareEditPreview(event)) return { outcome: { kind: "edit-preview-withheld" }, rounds: 0 }
+        if (config instanceof Error) {
+          return { outcome: { kind: "error", error: `Invalid autoReview configuration: ${truncate(config.message, 50)}` }, rounds: 0 }
+        }
+        // The call is already in the session's messages; it goes last, as the action.
+        stats.phase = "context"
+        phaseStarted = Date.now()
+        const sessionInfo = async () => {
+          try {
+            return await (options.sessionInfo ? options.sessionInfo(event.sessionID, signal) : ctx.session.get({ sessionID: event.sessionID }, { signal }))
+          } catch { return undefined }
+        }
+        const [messages, session] = await Promise.all([
+          options.context ? options.context(event.sessionID, signal) : ctx.session.context({ sessionID: event.sessionID }, { signal }),
+          sessionInfo(),
+        ])
+        checkDeadline()
+        const linkedAction = event.action === "external_directory" || event.action === "subagent"
+        if (linkedAction) action = actionLine(event, shell, messages)
+        const permissions = await rememberedPermissions(ctx.storage, event.sessionID, checkDeadline)
+        checkDeadline()
+        stats.contextMs = Date.now() - phaseStarted
+        stats.phase = "prepare"
+        phaseStarted = Date.now()
+        let writeScope: WriteScope | undefined
+        try { writeScope = options.writeScope?.() } catch { /* Unknown settings are reported as unavailable. */ }
+        checkDeadline()
+        let given: Instruction[] = []
         try {
-          signal.throwIfAborted()
-          return look(lookup, { cwd: workspace, denyRead: options.unreadable?.() ?? [], process: (pid) => processes.inspect(pid, event.sessionID) })
-        } catch {
+          const denyRead = options.unreadable?.()
+          checkDeadline()
+          if (denyRead !== undefined) given = instructions(workspace, denyRead, { project: ctx.location.project.directory })
+        } catch { /* Continue review without files when the read policy is unavailable. */ }
+        checkDeadline()
+        const chatSource = session?.id !== event.sessionID ? "unverified_prompt"
+          : session.parentID !== undefined ? "child_prompt"
+          : session.fork !== undefined ? "fork" : "user"
+        const entries = transcriptEntries(messages, event.source?.id, config.answerSource, config.toolAnswers, config.messageAnswers,
+          { chatSource, omitInFlightCalls: linkedAction })
+        sandboxViolationsCount = entries.reduce((count, entry) => count + (entry.sandboxViolationsCount ?? 0), 0)
+        if (editHasMetadata) {
+          showEditPreview = canShareEditPreview(event)
+          if (!showEditPreview) return { outcome: { kind: "edit-preview-withheld" }, rounds: 0 }
+          action = actionLine(event, shell, messages, showEditPreview)
+        }
+        const prompt = reviewPrompt({
+          policy: config.policy,
+          cwd: workspace,
+          instructions: given,
+          transcript: renderTranscript(entries, stats),
+          action,
+          ...(writeScope && { writeScope }),
+          processes: processes.forSession(event.sessionID),
+          permissions,
+        })
+        stats.prepareMs = Date.now() - phaseStarted
+        stats.promptTokens = approxTokens(prompt)
+        checkDeadline()
+        stats.phase = "model"
+        // The reviewer reads nothing when the unreadable paths are unknown.
+        const lookAt = (lookup: Parameters<typeof look>[0]) => {
+          try {
+            const denyRead = options.unreadable?.()
+            checkDeadline()
+            if (denyRead !== undefined) return look(lookup, { cwd: workspace, denyRead, process: (pid) => processes.inspect(pid, event.sessionID) })
+          } catch { /* Stop the lookup if the current policy cannot be applied. */ }
+          checkDeadline()
           return "Not read: which paths are kept unreadable is unknown."
         }
-      }
-      const ask = async (text: string, signal: AbortSignal) => (await (options.generate ? options.generate({ prompt: text, model: config.model }, signal) : ctx.generate.text({ prompt: text, model: config.model }, { signal }))).text
-      return runReview(prompt, ask, lookAt, { signal, progress })
-      }, config.timeoutMs)) ?? { outcome: { kind: "timeout" }, rounds: progress.rounds, ...(progress.answer !== undefined && { answer: progress.answer }) }
+        const ask = async (text: string, signal: AbortSignal) => (await (options.generate ? options.generate({ prompt: text, model: config.model }, signal) : ctx.generate.text({ prompt: text, model: config.model }, { signal }))).text
+        return runReview(prompt, ask, lookAt, { signal, progress, checkDeadline })
+      }, timeoutMs)
+      if (completed === false) return
+      result = completed ?? { outcome: { kind: "timeout" }, rounds: progress.rounds, ...(progress.answer !== undefined && { answer: progress.answer }) }
     } catch (error) {
       result = { outcome: { kind: "error", error: truncate(error instanceof Error ? error.message : String(error), 50) }, rounds: progress.rounds, ...(progress.answer !== undefined && { answer: progress.answer }) }
     }
     if (stats.phase === "context") stats.contextMs = Date.now() - phaseStarted
     if (stats.phase === "prepare") stats.prepareMs = Date.now() - phaseStarted
-    return { ...result, stats, sandboxViolationsCount, calls: progress.calls.map(({ started, ...call }, index) => ({ ...call, ...(result.outcome.kind === "timeout" && index === progress.calls.length - 1 && call.status !== "completed" ? { ms: Date.now() - started, status: "timeout" } : call.status === "running" ? { ms: Date.now() - started, status: "interrupted" } : {}) })), lookups: progress.lookups, repairs: progress.repairs }
+    const calls = progress.calls.map(({ started, ...call }, index) => {
+      if (result.outcome.kind === "timeout" && index === progress.calls.length - 1 && call.status !== "completed") {
+        return { ...call, ms: Date.now() - started, status: "timeout" as const }
+      }
+      if (call.status === "running") return { ...call, ms: Date.now() - started, status: "interrupted" as const }
+      return call
+    })
+    return { ...result, action, showEditPreview, t3, stats, sandboxViolationsCount, calls, lookups: progress.lookups, repairs: progress.repairs }
   }
 
   /** The line on the prompt saying why the review left the request to the user. */
@@ -248,6 +317,8 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
     switch (outcome.kind) {
       case "verdict":
         return outcome.verdict.reason || say.noReason
+      case "edit-preview-withheld":
+        return say.editPreviewWithheld
       case "unreadable":
         return say.unreadable
       case "kept-looking":
@@ -276,47 +347,35 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
     // Off, OpenCode asks as it would; on but unusable, the user answers on this module's prompt unreviewed.
     const { config, escalationMode } = autoReview()
     if (config === undefined) return
-    // Under T3, only its Auto mode is ours to review; every other mode is T3's own question.
-    if (await leavesToT3(event.sessionID)) return
-    let outcome: Outcome
     const reviewID = randomUUID()
     const started = Date.now()
-    const base = { schemaVersion: 2, reviewID, time: new Date(started).toISOString(), sessionID: event.sessionID, ...(event.source && { callID: event.source.id }), cwd: workspace, action: event.action, resources: truncate(event.resources.join("\n"), 500), codeRevision: reviewRevision, opencodeVersion: ctx.app.version }
     const unsandboxed = atPath(event.metadata, "input.unsandboxed")
-    const reviewFields = { ...base, type: "review", escalationMode, ...(typeof unsandboxed === "boolean" && { unsandboxed }) }
     const timeoutMs = config instanceof Error ? REVIEW_TIMEOUT_MS : config.timeoutMs
-    if (!(config instanceof Error)) {
-      const done = await review(event, config)
-      outcome = done.outcome
-      logReview({
-        ...reviewFields,
-        policyHash: fingerprint(config.policy),
-        model: `${config.model.providerID}/${config.model.id}`,
-        ...(config.model.variant && { variant: config.model.variant }),
-        ms: Date.now() - started,
-        rounds: done.rounds,
-        stats: done.stats,
-        calls: done.calls,
-        lookups: done.lookups,
-        repairs: done.repairs,
-        sandboxViolationsCount: done.sandboxViolationsCount,
-        ...((outcome.kind !== "verdict" || outcome.verdict.decision === "ask") && { escalatedTo: escalationMode }),
-        outcome: outcome.kind === "verdict" ? outcome.verdict.decision : outcome.kind,
-        ...(outcome.kind === "verdict" && outcome.verdict.reason && { reason: outcome.verdict.reason }),
-        ...(outcome.kind === "error" && { error: outcome.error }),
-        ...(done.answer !== undefined && { answer: truncate(done.answer, 500) }),
-      })
-      if (outcome.kind === "verdict" && outcome.verdict.decision !== "ask") {
-        event.effect = outcome.verdict.decision
-        if (outcome.verdict.decision === "deny") event.message = [event.message, `${REVIEW}${why(outcome, timeoutMs)}`].filter(Boolean).join("\n")
-        else if (event.source) approved.add(event.source.id)
-        return
-      }
-    } else {
-      outcome = { kind: "error", error: `Invalid autoReview configuration: ${truncate(config.message, 50)}` }
-      logReview({ ...reviewFields, escalatedTo: escalationMode, outcome: "error", error: outcome.error, ms: Date.now() - started, rounds: 0 })
+    const done = await review(event, config, timeoutMs)
+    if (!done) return // T3 handles the request in this mode.
+    const { outcome } = done
+    logReview({
+      type: "review", reviewID, time: new Date(started).toISOString(), action: event.action, escalationMode,
+      ...(typeof unsandboxed === "boolean" && { unsandboxed }),
+      ...(config instanceof Error && { configurationError: true }),
+      ms: Date.now() - started,
+      rounds: done.rounds,
+      stats: done.stats,
+      calls: done.calls,
+      lookups: done.lookups,
+      repairs: done.repairs,
+      sandboxViolationsCount: done.sandboxViolationsCount,
+      ...((outcome.kind !== "verdict" || outcome.verdict.decision === "ask") && { escalatedTo: escalationMode }),
+      outcome: outcome.kind === "verdict" ? outcome.verdict.decision : outcome.kind,
+    })
+    if (outcome.kind === "verdict" && outcome.verdict.decision !== "ask") {
+      event.effect = outcome.verdict.decision
+      if (outcome.verdict.decision === "deny") event.message = [event.message, `${REVIEW}${why(outcome, timeoutMs)}`].filter(Boolean).join("\n")
+      else if (event.source) approved.add(event.source.id)
+      return
     }
-    const message = [event.message, `${REVIEW}${why(outcome, timeoutMs)}`].filter(Boolean).join("\n")
+    const hideEditPreview = event.action === "edit" && !done.showEditPreview
+    const message = [hideEditPreview ? undefined : event.message, `${REVIEW}${why(outcome, timeoutMs)}`].filter(Boolean).join("\n")
     if (escalationMode === "deny") {
       event.effect = "deny"
       event.message = message
@@ -331,18 +390,17 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
     // T3 Code's card draws the action itself when the request has no resources,
     // so the action takes the resources' place there; the real targets stay in
     // the receipt either way.
-    const shown = (await isT3(event.sessionID)) && message
+    const shown = done.t3 && message
       ? [...(event.resources.length === 0 ? [event.action] : event.resources), message]
       : [...event.resources]
     const prompt: StandIn = {
       message,
       sessionID: event.sessionID, action: event.action, resources: [...event.resources], shown,
-      details: actionLine(event), receipt,
+      details: done.action ?? actionLine(event), receipt,
     }
     standIns.set(stand, prompt)
     const prompted = Date.now()
-    let decision = "interrupted"
-    let feedback: string | undefined
+    let decision: PermissionDecision = "interrupted"
     try {
       await ctx.permission.assert({
         sessionID: event.sessionID,
@@ -352,7 +410,7 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
         // Native clients show "always" for this literal marker. It cannot
         // grant access to the request's actual resources.
         save: [rememberPattern()],
-        metadata: { ...event.metadata, [STAND_IN]: stand },
+        metadata: { ...(!hideEditPreview && event.metadata), [STAND_IN]: stand },
         ...(event.source && { source: event.source }),
       })
       // The host publishes the reply before resolving assert. Wait for our
@@ -372,11 +430,10 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
       event.effect = "deny"
       event.message = error.message
       decision = "reject-with-feedback"
-      feedback = truncate(error.message, 500)
     } finally {
       standIns.delete(stand)
       if (prompt.requestID) pending.delete(prompt.requestID)
-      logReview({ ...base, type: "permission", time: new Date().toISOString(), promptedAt: new Date(prompted).toISOString(), decision, ms: Date.now() - prompted, ...(feedback && { feedback }) })
+      logReview({ type: "permission", reviewID, time: new Date().toISOString(), promptedAt: new Date(prompted).toISOString(), decision, ms: Date.now() - prompted })
     }
   })
   // An auto-approved call says so above its output.

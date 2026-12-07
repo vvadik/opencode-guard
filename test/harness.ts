@@ -1,4 +1,5 @@
-import { resolve } from "node:path"
+import { homedir } from "node:os"
+import { join, resolve } from "node:path"
 import { Schema } from "effect"
 import { ShellParse } from "@opencode/core/shell/parse"
 import { Effect } from "effect"
@@ -24,7 +25,7 @@ export type Request = {
   source?: { type?: string; messageID?: string; id: string }
 }
 export type Evaluation = Request & { effect: string; message?: string }
-type Hook = (event: any) => Promise<void> | void
+type Hook = (event: any) => Promise<unknown> | unknown
 export type Answer = "once" | "always" | "reject" | { readonly feedback: string }
 
 /** OpenCode's shell input, as an Effect struct. */
@@ -38,7 +39,7 @@ export const toolError = (message: string) => Object.assign(new Error(message), 
 /** What OpenCode's permission check rejects with when the user declines without a word: it ends the agent's step. */
 export const declined = () => Object.assign(new Error(""), { _tag: "Permission.DeclinedError" })
 
-export function harness(options: { reply?: () => Promise<string>; answer?: Answer | ((request: Request) => Promise<Answer>); effect?: (request: Request) => string; shellEffect?: string; storage?: Map<string, any>; mcpServers?: readonly string[] } = {}) {
+export function harness(options: { reply?: () => Promise<string>; answer?: Answer | ((request: Request) => Promise<Answer>); effect?: (request: Request) => string; shellEffect?: string; externalDirectory?: boolean; storage?: Map<string, any>; mcpServers?: readonly string[] } = {}) {
   const workspace = tempDir("plugin")
   const handlers: Record<string, Hook[]> = {}
   const hooks: string[] = []
@@ -48,7 +49,7 @@ export function harness(options: { reply?: () => Promise<string>; answer?: Answe
   const decided: { request: Request; effect: string; message?: string }[] = []
   const reviews: { prompt: string; model: unknown }[] = []
   const received: unknown[] = []
-  const ran: string[] = []
+  const spawned: string[] = []
   let call: { id: string; input: Record<string, unknown> } | undefined
   let calls = 0
   let requests = 0
@@ -123,7 +124,8 @@ export function harness(options: { reply?: () => Promise<string>; answer?: Answe
     shell: { hook: hook("shell") },
     permission: { hook: hook("permission"), assert: (input: Request) => request(input) },
     session: {
-      context: async () => [
+      get: async ({ sessionID }: { sessionID: string }): Promise<{ id: string; parentID?: string; fork?: object }> => ({ id: sessionID }),
+      context: async (_input?: { sessionID: string }) => [
         { type: "assistant", id: "m1", content: [{ type: "text", text: "Shall I check the PID?" }] },
         { type: "user", id: "m2", text: "yes, go ahead" },
         { type: "assistant", id: "m3", content: [{ type: "tool", id: call?.id, name: "shell", state: { status: "running", input: call?.input } }] },
@@ -142,19 +144,37 @@ export function harness(options: { reply?: () => Promise<string>; answer?: Answe
   }
 
   /** OpenCode's shell tool for one call: the shell hook, its own permission check, the command. */
-  async function shellTool(input: { command: string; workdir?: string }, id: string) {
-    const event = { command: input.command, cwd: input.workdir, shell: "/bin/sh", env: {} as Record<string, string> }
+  async function shellTool(input: { command: string; workdir?: string; timeout?: number; background?: boolean }, id: string) {
+    const timeout = input.background ? input.timeout ?? 0 : input.timeout || 120_000
+    const event = { command: input.command, cwd: input.workdir ?? workspace, timeout, shell: "/bin/sh", env: {} as Record<string, string> }
     await run("shell.create.before", event)
-    const cwd = resolve(workspace, event.cwd ?? ".")
-    const parsed = await Effect.runPromise(ShellParse.scan(event.command, "/bin/sh", cwd)).catch(() => undefined)
+    event.env.AGENT = "1"
+    event.env.OPENCODE = "1"
+    event.env.AI_AGENT ||= "opencode"
+    event.env.OPENCODE_SESSION_ID = "s"
+    const workdir = event.cwd === "~" ? homedir() : event.cwd.startsWith("~/") ? join(homedir(), event.cwd.slice(2)) : event.cwd
+    const cwd = event.cwd = resolve(workspace, workdir)
+    const preparedTimeout = event.timeout
+    const parsed = await Effect.runPromise(ShellParse.scan(event.command, event.shell, cwd)).catch(() => undefined)
+    const source = { type: "tool", messageID: "m", id }
+    if (options.externalDirectory) await request({
+      sessionID: "s", agent: "build", action: "external_directory", resources: [join(cwd, "*")], source,
+    })
     if (parsed?.commands.length) await request({
       sessionID: "s", agent: "build", action: "shell", resources: parsed.commands.map(({ resource }) => resource),
-      save: parsed.commands.map(({ save }) => save), source: { type: "tool", messageID: "m", id },
+      save: parsed.commands.map(({ save }) => save), source,
     }, options.shellEffect ?? "allow")
-    if (event.shell !== "/bin/sh") return { content: "(sandboxed)", metadata: { status: "completed", exit: 0 } }
-    ran.push(event.command)
-    const out = Bun.spawnSync(["/bin/sh", "-c", event.command], { cwd })
-    return { content: out.stdout.toString().trim() || out.stderr.toString().trim(), metadata: { status: "completed", exit: out.exitCode } }
+    if (!input.background) event.timeout = 0
+    if (event.shell !== "/bin/sh" && !Object.getOwnPropertyDescriptor(event, "shell")?.get) {
+      return { content: "(sandboxed)", metadata: { status: "completed", exit: 0 } }
+    }
+    spawned.push(event.command)
+    const out = Bun.spawnSync([event.shell, "-c", event.command], { cwd, env: event.env })
+    return {
+      content: out.stdout.toString().trim() || out.stderr.toString().trim(),
+      metadata: { status: "completed", exit: out.exitCode },
+      timeouts: { prepared: preparedTimeout, launch: event.timeout },
+    }
   }
   /** A shell call as the agent makes it; unsandboxed unless `extra` says otherwise. */
   async function shell(command: string, explanation = "Say hi; read-only.", extra: Record<string, unknown> = {}) {
@@ -163,9 +183,13 @@ export function harness(options: { reply?: () => Promise<string>; answer?: Answe
     const before = { tool: "shell", sessionID: "s", agent: "build", messageID: "m", id: current.id, input: { ...current.input } }
     await run("tool.execute.before", before)
     received.push(before.input)
-    const after = { ...before, status: "completed", result: await shellTool(before.input as { command: string }, current.id) }
+    const result = await shellTool(before.input as { command: string }, current.id).catch(async (error: unknown) => {
+      await run("tool.execute.after", { ...before, status: "error", error })
+      throw error
+    })
+    const after = { ...before, status: "completed", result }
     await run("tool.execute.after", after)
     return after.result
   }
-  return { ctx, workspace, hooks, handlers, prompts, decided, reviews, received, ran, shellInfo, request, shell, shellTool, run, storage, saved, emit }
+  return { ctx, workspace, hooks, handlers, prompts, decided, reviews, received, spawned, shellInfo, request, shell, shellTool, run, storage, saved, emit }
 }

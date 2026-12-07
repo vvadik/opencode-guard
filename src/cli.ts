@@ -1,10 +1,15 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process"
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs"
+import { homedir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
 import { parseArgs } from "node:util"
+import { names, systemDirectory } from "@opencode/core/config/discovery"
+import { normalize } from "@opencode/core/config/normalize"
+import { match } from "@opencode/core/util/wildcard"
+import type { Permission } from "@opencode/schema/permission"
 import { atPath, loadAutoReview } from "./autoreview/config.ts"
-import { readConfigFile, resolveConfigDir, resolveConfigPath } from "./config.ts"
+import { readConfigFile, resolveConfigPath } from "./config.ts"
 import { resolvePackageRoot } from "./package-root.ts"
 import { resolveWrapper } from "./sandbox/guard.ts"
 import { sandboxConfig, sandboxSection } from "./sandbox/sandbox.ts"
@@ -92,10 +97,79 @@ function auditLines(result: Audit): string[] {
   ]
 }
 
-function readJsonc(path: string): Record<string, unknown> {
+function readJsonc(text: string): Record<string, unknown> {
   const strings = /"(?:\\[\s\S]|[^"\\])*"/.source
-  const clean = readFileSync(path, "utf8").replace(new RegExp(`${strings}|/\\*[\\s\\S]*?\\*/|//[^\\r\\n]*`, "g"), (token) => token.startsWith("/") ? " " : token)
+  const clean = text.replace(new RegExp(`${strings}|/\\*[\\s\\S]*?\\*/|//[^\\r\\n]*`, "g"), (token) => token.startsWith("/") ? " " : token)
   return object(JSON.parse(clean.replace(new RegExp(`${strings}|,(?=\\s*[}\\]])`, "g"), (token) => token === "," ? "" : token)))
+}
+
+const configFiles = (dir: string) => names.map((name) => join(dir, name))
+
+function canonical(path: string): string {
+  try { return realpathSync(path) }
+  catch { return path }
+}
+
+/** The ordinary file sources, in OpenCode 2.3.2 load order from low to high. */
+function localConfigPaths(cwd: string): string[] {
+  const configHome = process.env.XDG_CONFIG_HOME || join(homedir(), ".config")
+  const global = resolve(process.env.OPENCODE_CONFIG_DIR ?? join(configHome, "opencode"))
+  const system = systemDirectory()
+  const globals = configFiles(global)
+  const configRoots = [global, system].map(canonical)
+  if (configRoots.includes(canonical(cwd))) return globals
+
+  const parents: string[] = []
+  for (let dir = cwd; ; dir = dirname(dir)) {
+    parents.push(dir)
+    if (dir === dirname(dir)) break
+  }
+  parents.reverse()
+  // Global sources cannot re-enter through the ancestor walk, including through a link.
+  const home = process.env.OPENCODE_TEST_HOME ?? homedir()
+  const globalSources = [...globals, ...configFiles(system), join(home, ".claude"), join(home, ".agents")]
+  const excluded = new Set([...configRoots, ...globalSources.map(canonical)])
+  const projectSource = (path: string) => !excluded.has(canonical(path))
+  const direct = parents.flatMap(configFiles).filter(projectSource)
+  const supplementary = parents.map((dir) => join(dir, ".opencode")).filter(projectSource).flatMap(configFiles)
+  return [...globals, ...direct, ...supplementary]
+}
+
+function inspectShellPermissions(cwd: string) {
+  const paths: string[] = []
+  const limitations: string[] = []
+  let winner: { path: string; effect: Permission.Effect } | undefined
+  for (const path of localConfigPaths(cwd)) {
+    let text: string
+    try {
+      if (!statSync(path).isFile()) {
+        limitations.push(`${path} is not a regular file`)
+        continue
+      }
+      text = readFileSync(path, "utf8")
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== "ENOENT" && code !== "ENOTDIR") limitations.push(`${path} could not be read`)
+      continue
+    }
+    paths.push(path)
+    // The host substitutes on raw text. Avoid reading referenced files or environment values.
+    if (/\{(?:env|file):[^}]+}/.test(text)) {
+      limitations.push(`${path} uses configuration substitutions`)
+      continue
+    }
+    let raw: unknown
+    try { raw = readJsonc(text) }
+    catch { throw new Error(`${path} is not a valid OpenCode JSONC document`) }
+    const config = normalize(raw)
+    if (config.type === "rejected") throw new Error(`${path} must contain an OpenCode configuration object`)
+    if (config.diagnostics.some(({ kind, path: [key] }) => kind === "invalid" &&
+      (key === "permissions" || key === "permission" || key === "tools"))) limitations.push(`${path} has invalid permission settings`)
+    const rule = (config.encoded.permissions as Permission.Ruleset | undefined)?.findLast(({ action, resource }) =>
+      match("shell", action) && /^\*+$/.test(resource))
+    if (rule) winner = { path, effect: rule.effect }
+  }
+  return { paths, limitations, winner }
 }
 
 type Check = { name: string; status: "pass" | "warn" | "fail"; detail: string }
@@ -145,25 +219,17 @@ function doctor(checkModel: boolean, checkAudit: boolean) {
     return path
   })
   check("Shell wrapper", () => resolveWrapper(import.meta.url))
-  const paths = [...new Set([resolveConfigDir(), process.cwd()].flatMap((dir) => ["opencode.json", "opencode.jsonc"].map((name) => resolve(dir, name))))].filter(existsSync)
   check("OpenCode permissions", () => {
-    for (const path of paths) {
-      const { permissions } = readJsonc(path)
-      if (permissions === undefined) continue
-      if (!Array.isArray(permissions) || permissions.some((rule) =>
-        typeof atPath(rule, "action") !== "string" || typeof atPath(rule, "resource") !== "string" ||
-        !["allow", "ask", "deny"].some((effect) => effect === atPath(rule, "effect")),
-      )) throw new Error(`${path} permissions must contain OpenCode V2 rules with action, resource and effect`)
-      const shellRule = permissions.findLast((rule) => {
-        const action = atPath(rule, "action")
-        return (action === "*" || action === "shell") && atPath(rule, "resource") === "*"
-      })
-      if (atPath(shellRule, "effect") === "allow") {
-        checks.push({ name: "Wildcard permission", status: "warn", detail: `${path} grants shell * → allow if the plugin fails to load` })
-      }
+    const { paths, limitations, winner } = inspectShellPermissions(process.cwd())
+    if (winner?.effect === "allow") {
+      checks.push({ name: "Wildcard permission", status: "warn", detail: `${winner.path} grants shell * → allow in the evaluated static files if the plugin fails to load` })
     }
-    return paths.join(", ") || "No opencode.json(c) found"
+    const rule = winner ? `Last evaluated blanket rule is shell * → ${winner.effect} (${winner.path}).` : "No evaluated blanket shell rule."
+    const detail = `Static OpenCode 2.3.2 files in load order (${paths.join(", ") || "none found"}). ${rule}`
+    return limitations.length ? { warning: `${detail} Incomplete static check (${limitations.join(", ")}).` } : detail
   })
+  checks.push({ name: "OpenCode permission coverage", status: "warn",
+    detail: "Offline scope is top-level rules in local global and project files. Managed and system settings, explicit or inline host overrides, integrations, agent and plugin rules, and live session or saved permissions are unassessed." })
   if (checkModel) check("Review model", () => {
     if (!model) throw new Error("No valid autoReview.model is configured")
     const result = run("opencode", ["models", "--standalone"], { timeout: 30_000 })

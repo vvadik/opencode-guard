@@ -1,6 +1,7 @@
 import { closeSync, openSync, readdirSync, readSync, realpathSync, statSync } from "node:fs"
 import { homedir } from "node:os"
-import { isAbsolute, join, resolve, sep } from "node:path"
+import { isAbsolute, resolve } from "node:path"
+import { containsGlobChars, denyGlobRegex, isAtOrUnder, normalizePathForSandbox, removeTrailingGlobSuffix } from "@anthropic-ai/sandbox-runtime/dist/sandbox/sandbox-utils.js"
 
 /**
  * The reviewer's look at local files before it decides: it cannot call tools
@@ -55,23 +56,27 @@ export function parseLookups(text: string, strict = false): Lookup[] {
   return lookups
 }
 
+/** A sandbox deny pattern or the literal path of a masked credential file. */
+export type ReadRule = string | { readonly literal: string }
+
 export interface LookOptions {
   /** Where relative paths start: the session's directory. */
   readonly cwd: string
   readonly home?: string
-  /** Paths kept unreadable, written as sandbox settings write them (`~`, globs). */
-  readonly denyRead: readonly string[]
+  /** Paths kept unreadable. The runtime anchors relative rules at the process cwd. */
+  readonly denyRead: readonly ReadRule[]
   readonly process?: (pid: number) => string
 }
 
-const READ_BYTES = 256 * 1024
+export const READ_BYTES = 256 * 1024
 /** Lines a read gives without a limit. */
 export const READ_LINES = 400
 const LIST_ENTRIES = 200
 
-const expand = (path: string, options: LookOptions) => {
-  const home = options.home ?? homedir()
-  const full = path === "~" ? home : path.startsWith("~/") ? join(home, path.slice(2)) : path
+const expandHome = (path: string, home: string) => path === "~" ? home : path.startsWith("~/") ? home + path.slice(1) : path
+
+const expandLookup = (path: string, options: LookOptions) => {
+  const full = expandHome(path, options.home ?? homedir())
   return isAbsolute(full) ? resolve(full) : resolve(options.cwd, full)
 }
 
@@ -84,41 +89,45 @@ function real(path: string): string | undefined {
   }
 }
 
-/**
- * A deny glob as sandbox-runtime reads it (its globToRegex): `**\/` is any
- * number of directories, none included, `**` anything, `*` and `?` stop at
- * `/`; a match covers everything beneath it.
- */
-function denyGlob(pattern: string): RegExp {
-  const source = pattern
-    .replace(/[.^$+{}()|\\]/g, "\\$&")
-    .replace(/\*\*\//g, "\0GS\0")
-    .replace(/\*\*/g, "\0G\0")
-    .replace(/\*/g, "[^/]*")
-    .replace(/\?/g, "[^/]")
-    .replaceAll("\0GS\0", "(.*/)?")
-    .replaceAll("\0G\0", ".*")
-  return new RegExp(`^${source}(/.*)?$`)
+/** True when `path` is kept unreadable: under a denied path, or matching a denied glob. */
+export function readDenied(path: string, options: Pick<LookOptions, "home" | "denyRead">): boolean {
+  return options.denyRead.some((entry) => {
+    const rule = typeof entry === "string" ? removeTrailingGlobSuffix(entry) : entry.literal
+    const glob = typeof entry === "string" && containsGlobChars(rule)
+    const target = normalizePathForSandbox(options.home === undefined ? rule : expandHome(rule, options.home), { literal: !glob })
+    if (glob) return new RegExp(denyGlobRegex(target)).test(path)
+    const resolved = real(target) ?? target
+    // Keep the reviewer's deny in force on either spelling of a literal path.
+    return isAtOrUnder(path, target) || isAtOrUnder(path, resolved)
+  })
 }
 
-/** True when `path` is kept unreadable: under a denied path, or matching a denied glob. */
-function denied(path: string, options: LookOptions): boolean {
-  return options.denyRead.some((entry) => {
-    const target = expand(entry, options)
-    if (/[*?[\]]/.test(target)) return denyGlob(target).test(path)
-    const resolved = real(target) ?? target
-    return path === resolved || path.startsWith(resolved.endsWith(sep) ? resolved : resolved + sep)
-  })
+/** Check both spellings before returning the actual path the reviewer can open. */
+export function resolveReadablePath(requestPath: string, options: LookOptions): { path: string } | { reason: string } {
+  // Denied as written and as resolved, before saying whether it is there.
+  const full = expandLookup(requestPath, options)
+  const path = real(full)
+  if (readDenied(full, options) || (path !== undefined && readDenied(path, options))) return { reason: "Not read: this path is kept unreadable." }
+  return path === undefined ? { reason: "Not found." } : { path }
+}
+
+/** Read at most the given number of bytes from a path already checked for access. */
+export function readBytes(path: string, limit: number): Buffer {
+  const buffer = Buffer.alloc(limit)
+  const fd = openSync(path, "r")
+  try {
+    return buffer.subarray(0, readSync(fd, buffer, 0, limit, 0))
+  } finally {
+    closeSync(fd)
+  }
 }
 
 /** What a lookup finds, as text for the reviewer; a reason instead when it cannot be done. */
 export function look(lookup: Lookup, options: LookOptions): string {
   if (lookup.kind === "process") return options.process?.(lookup.pid) ?? "Process ownership is unavailable."
-  // Denied as written and as resolved, before saying whether it is there.
-  const full = expand(lookup.path, options)
-  const path = real(full)
-  if (denied(full, options) || (path !== undefined && denied(path, options))) return "Not read: this path is kept unreadable."
-  if (path === undefined) return "Not found."
+  const target = resolveReadablePath(lookup.path, options)
+  if ("reason" in target) return target.reason
+  const { path } = target
   let stat
   try {
     stat = statSync(path)
@@ -135,18 +144,21 @@ export function look(lookup: Lookup, options: LookOptions): string {
   }
   if (stat.isDirectory()) return "A directory: list it instead."
   if (!stat.isFile()) return "Not read: not a regular file."
-  const buffer = Buffer.alloc(Math.min(stat.size, READ_BYTES))
-  const fd = openSync(path, "r")
-  try {
-    readSync(fd, buffer, 0, buffer.length, 0)
-  } finally {
-    closeSync(fd)
-  }
+  const buffer = readBytes(path, Math.min(stat.size, READ_BYTES))
   if (buffer.subarray(0, 8192).includes(0)) return "Not read: a binary file."
   const lines = buffer.toString().split("\n")
-  if (stat.size > READ_BYTES) lines.pop()
+  const capped = buffer.length === READ_BYTES && stat.size > READ_BYTES
+  const partialLine = capped && lines.pop() !== ""
   const first = Math.max(1, lookup.offset ?? 1)
   const shown = lines.slice(first - 1, first - 1 + (lookup.limit ?? READ_LINES))
-  const rest = lines.length - (first - 1 + shown.length)
-  return [...shown.map((line, i) => `${first + i}: ${line}`), ...(rest > 0 || stat.size > READ_BYTES ? ["… more below; read again with a later offset"] : [])].join("\n")
+  const next = first + shown.length
+  const result = shown.map((line, i) => `${first + i}: ${line}`)
+  if (next <= lines.length) result.push(capped
+    ? `… more complete lines are available within the byte limit. Use offset="${next}" to continue.`
+    : "… more below; read again with a later offset")
+  if (capped) {
+    const omitted = partialLine ? ` Line ${lines.length + 1} crosses the limit and was omitted.` : ""
+    result.push(`… lookup reads only the first ${READ_BYTES / 1024} KiB. Offsets cannot read beyond this limit.${omitted}`)
+  }
+  return result.join("\n")
 }

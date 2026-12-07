@@ -8,21 +8,24 @@ import type { Plugin } from "@opencode/plugin"
  * Even an actual request for it must still ask (see the evaluate hook).
  */
 const PATTERN = "auto review consent"
+/** Metadata marking a replacement permission card. Auto review verifies its token. */
+export const STAND_IN = "opencode-guard.stand-in"
 
 export const rememberPattern = (): string => PATTERN
 export const isRememberPattern = (resource: string): boolean => resource === PATTERN
 export const memoryPrefix = (sessionID: string): string => `autoReview:always:${sessionID}:`
 
 /** Each receipt has its own key, so concurrent answers cannot overwrite one another. */
-export async function rememberedPermissions(storage: Plugin.Context["storage"], sessionID: string, signal: AbortSignal): Promise<unknown[]> {
+export async function rememberedPermissions(storage: Plugin.Context["storage"], sessionID: string, checkDeadline: () => void): Promise<unknown[]> {
   const entries: unknown[] = []
   let after: string | undefined
   do {
-    signal.throwIfAborted()
+    checkDeadline()
     const page = await storage.scan({ prefix: memoryPrefix(sessionID), ...(after && { after }), limit: 100 })
+    checkDeadline()
     entries.push(...page.entries.map((entry) => entry.value))
     after = page.next
   } while (after)
-  signal.throwIfAborted()
+  checkDeadline()
   return entries
 }

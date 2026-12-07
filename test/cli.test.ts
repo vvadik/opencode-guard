@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
-import { join, resolve } from "node:path"
+import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { resolveConfigDir, resolveConfigPath } from "../src/config.ts"
 import { tempDir } from "./tmp.ts"
@@ -13,11 +13,11 @@ function fixture(launcher: string[] = []) {
   const bin = join(dir, "bin")
   mkdirSync(bin)
   const script = (name: string, text: string) => writeFileSync(join(bin, name), `#!/bin/sh\n${text}\n`, { mode: 0o755 })
-  const exec = (...args: string[]) => Bun.spawnSync([...launcher, process.execPath, cli, ...args], {
-    cwd: dir,
+  const execFrom = (cwd: string, ...args: string[]) => Bun.spawnSync([...launcher, process.execPath, cli, ...args], {
+    cwd,
     env: { ...process.env, BUN_BE_BUN: "1", OPENCODE_CONFIG_DIR: config, PATH: `${bin}:/usr/bin:/bin` },
   })
-  return { dir, config, script, exec }
+  return { dir, config, script, execFrom, exec: (...args: string[]) => execFrom(dir, ...args) }
 }
 
 test("resolves guard settings beside OpenCode settings", () => {
@@ -54,6 +54,23 @@ test("doctor parses JSONC and checks models only by opt-in", () => {
   expect(optIn).toContainEqual({ name: "Review model", status: "pass", detail: "demo/local" })
 })
 
+test("doctor reports a non-boolean enabled value as a guard configuration failure", () => {
+  const { config, script, exec } = fixture()
+  script("opencode", 'test "$1" = --version || exit 9; echo opencode v2.3.2')
+  mkdirSync(config)
+  const path = join(config, "opencode-guard.json")
+  const review = { model: "demo/local", policy: ["Ask."], escalationMode: "deny" }
+  for (const autoReview of [review, { ...review, enabled: false }, { ...review, enabled: true }, { ...review, enabled: "true" }]) {
+    writeFileSync(path, JSON.stringify({ sandbox: {}, autoReview }))
+    const result = exec("doctor", "--json")
+    const invalid = "enabled" in autoReview && autoReview.enabled === "true"
+    expect(result.exitCode).toBe(invalid ? 1 : 0)
+    expect(JSON.parse(result.stdout.toString()).checks).toContainEqual({
+      name: "Guard configuration", status: invalid ? "fail" : "pass", detail: invalid ? "autoReview.enabled must be a boolean" : path,
+    })
+  }
+})
+
 const wildcard = { action: "*", resource: "*", effect: "allow" }
 const shellAllow = { action: "shell", resource: "*", effect: "allow" }
 const shellAsk = { action: "shell", resource: "*", effect: "ask" }
@@ -70,6 +87,71 @@ test.each([
   writeFileSync(join(config, "opencode.json"), JSON.stringify({ permissions }))
   const checks = JSON.parse(exec("doctor", "--json").stdout.toString()).checks
   expect(checks.some((check: { name: string; status: string }) => check.name === "Wildcard permission" && check.status === "warn")).toBe(warn)
+})
+
+test("doctor finds the parent shell allow when run from a subdirectory", () => {
+  const { dir, script, exec, execFrom } = fixture()
+  script("opencode", 'test "$1" = --version || exit 9; echo opencode v2.3.2')
+  expect(exec("init").exitCode).toBe(0)
+  const repo = join(dir, "repo")
+  const nested = join(repo, "subdir")
+  mkdirSync(nested, { recursive: true })
+  const path = join(repo, "opencode.json")
+  writeFileSync(path, JSON.stringify({ permissions: [shellAllow] }))
+  const result = execFrom(nested, "doctor", "--json")
+  expect(result.exitCode).toBe(0)
+  expect(JSON.parse(result.stdout.toString()).checks).toContainEqual({
+    name: "Wildcard permission", status: "warn", detail: expect.stringContaining(path),
+  })
+})
+
+test("doctor reports the winning parent config and applies higher-priority files from a nested directory", () => {
+  const { dir, config, script, exec, execFrom } = fixture()
+  script("opencode", 'test "$1" = --version || exit 9; echo opencode v2.3.2')
+  expect(exec("init").exitCode).toBe(0)
+  const repo = join(dir, "repo")
+  const nested = join(repo, "subdir")
+  mkdirSync(nested, { recursive: true })
+  const installRule = (file: string, rule: { action: string; resource: string; effect: string }) => {
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, JSON.stringify({ permissions: [rule] }))
+  }
+  const globalJson = join(config, "opencode.json")
+  const globalJsonc = join(config, "opencode.jsonc")
+  const parentJson = join(repo, "opencode.json")
+  const parentJsonc = join(repo, "opencode.jsonc")
+  const nestedJson = join(nested, "opencode.json")
+  const supplementaryJson = join(repo, ".opencode", "opencode.json")
+  const supplementaryJsonc = join(repo, ".opencode", "opencode.jsonc")
+  for (const [file, rule] of [
+    [globalJson, shellAllow], [globalJsonc, shellAsk], [parentJson, wildcard], [parentJsonc, shellAsk],
+    [nestedJson, { ...shellAsk, effect: "deny" }], [supplementaryJson, { action: "sh*", resource: "**", effect: "allow" }],
+    [supplementaryJsonc, { ...shellAsk, effect: "deny" }],
+  ] as const) {
+    installRule(file, rule)
+    const result = execFrom(nested, "doctor", "--json")
+    expect(result.exitCode, result.stdout.toString() || result.stderr.toString()).toBe(0)
+    const checks = JSON.parse(result.stdout.toString()).checks as { name: string; status: string; detail: string }[]
+    const wildcardWarning = checks.find((check) => check.name === "Wildcard permission")
+    if (rule.effect === "allow") expect(wildcardWarning).toMatchObject({ status: "warn", detail: expect.stringContaining(file) })
+    else expect(wildcardWarning).toBeUndefined()
+    expect(checks.find((check) => check.name === "OpenCode permissions")).toMatchObject({
+      status: "pass", detail: expect.stringContaining(`shell * → ${rule.effect} (${file})`),
+    })
+  }
+})
+
+test("doctor marks config substitutions and live permission layers as unassessed offline", () => {
+  const { config, script, exec } = fixture()
+  script("opencode", 'test "$1" = --version || exit 9; echo opencode v2.3.2')
+  expect(exec("init").exitCode).toBe(0)
+  const path = join(config, "opencode.jsonc")
+  writeFileSync(path, '{ "permissions": [{ "action": "shell", "resource": "*", "effect": "{file:fixture.txt}" }] }')
+  const result = exec("doctor", "--json")
+  expect(result.exitCode).toBe(0)
+  const checks = JSON.parse(result.stdout.toString()).checks
+  expect(checks).toContainEqual({ name: "OpenCode permissions", status: "warn", detail: expect.stringContaining(path) })
+  expect(checks).toContainEqual({ name: "OpenCode permission coverage", status: "warn", detail: expect.stringContaining("live session") })
 })
 
 test.skipIf(process.platform !== "darwin")("doctor warns and exits successfully when Seatbelt cannot start", () => {
