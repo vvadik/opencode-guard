@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join, relative } from "node:path"
 import { look } from "../../src/autoreview/look.ts"
@@ -68,6 +68,37 @@ describe("sandboxConfig", () => {
       if (saved === undefined) delete process.env.OPENCODE_CONFIG_DIR
       else process.env.OPENCODE_CONFIG_DIR = saved
     }
+  })
+
+  test("protects standard names under a linked global config directory before they exist", () => {
+    const root = tempDir("linked-global-config-root")
+    const workspace = join(root, "workspace")
+    const physical = join(root, "settings")
+    const link = join(root, "config")
+    mkdirSync(workspace)
+    mkdirSync(physical)
+    symlinkSync(physical, link)
+    const saved = process.env.OPENCODE_CONFIG_DIR
+    process.env.OPENCODE_CONFIG_DIR = link
+    try {
+      const { filesystem } = sandboxConfig({ filesystem: { allowWrite: [root] } }, workspace)
+      for (const name of ["opencode.json", "opencode.jsonc", "opencode-guard.json", "plugin", "plugins", "AGENTS.md"]) {
+        expect(filesystem.denyWrite).toContain(join(link, name))
+        expect(filesystem.denyWrite).toContain(join(physical, name))
+      }
+      expect(filesystem.allowWrite).toEqual([root, workspace])
+    } finally {
+      if (saved === undefined) delete process.env.OPENCODE_CONFIG_DIR
+      else process.env.OPENCODE_CONFIG_DIR = saved
+    }
+  })
+
+  test("refuses a linked config whose physical name cannot be represented as a literal", () => {
+    const workspace = tempDir("literal-linked-config")
+    const target = join(workspace, "settings[fixture].json")
+    writeFileSync(target, "{}")
+    symlinkSync(target, join(workspace, "opencode.json"))
+    expect(() => sandboxConfig({}, workspace)).toThrow(`cannot represent ${JSON.stringify(target)} as a literal filesystem path`)
   })
 
   test("keeps what Claude Code's own sandbox keeps: its config here and above, its state and secrets", () => {
@@ -255,6 +286,61 @@ describe.skipIf(nested)("wrapCommand (real sandbox)", () => {
       expect(proc.stderr.toString()).toMatch(/operation not permitted/i)
       for (const path of paths) expect(readFileSync(path, "utf8")).toBe("fixture")
       expect(existsSync(absent)).toBe(false)
+      expect(readFileSync(ordinary, "utf8")).toBe("changed")
+    } finally {
+      if (saved === undefined) delete process.env.OPENCODE_CONFIG_DIR
+      else process.env.OPENCODE_CONFIG_DIR = saved
+    }
+  })
+
+  test("denies writes to linked config names and physical targets under an explicitly writable parent", async () => {
+    const root = tempDir("sandbox-linked-config-sources")
+    const project = join(root, "project")
+    const workspace = join(project, "nested")
+    const configDir = join(root, "config")
+    const data = join(root, "fixtures")
+    mkdirSync(workspace, { recursive: true })
+    mkdirSync(configDir)
+    mkdirSync(data)
+    const links = [
+      { link: join(project, "opencode.jsonc"), target: join(data, "project.jsonc"), directory: false },
+      { link: join(project, ".opencode"), target: join(data, "project-settings"), directory: true },
+      { link: join(configDir, "AGENTS.md"), target: join(data, "global-instructions.txt"), directory: false },
+      { link: join(configDir, "plugins"), target: join(data, "global-plugins"), directory: true },
+    ]
+    const existing: string[] = []
+    const absent: string[] = []
+    for (const { link, target, directory } of links) {
+      if (directory) {
+        mkdirSync(target)
+        writeFileSync(join(target, "existing.txt"), "fixture")
+        existing.push(join(link, "existing.txt"), join(target, "existing.txt"))
+        absent.push(join(link, "new.txt"), join(target, "new.txt"))
+      } else {
+        writeFileSync(target, "fixture")
+        existing.push(link, target)
+      }
+      symlinkSync(target, link)
+    }
+    const saved = process.env.OPENCODE_CONFIG_DIR
+    process.env.OPENCODE_CONFIG_DIR = configDir
+    try {
+      const config = sandboxConfig({ filesystem: { allowWrite: [root] } }, workspace)
+      expect(config.filesystem.allowWrite).toEqual([root, workspace])
+      expect(config.filesystem.denyWrite).toEqual(expect.arrayContaining(links.flatMap(({ link, target }) => [link, target])))
+      const ordinary = join(data, "ordinary.txt")
+      const command = [
+        ...[...existing, ...absent].map((path) => `printf changed > ${shellQuote(path)}`),
+        ...links.map(({ link }) => `/bin/rm ${shellQuote(link)}`),
+        `printf changed > ${shellQuote(ordinary)}`,
+      ].join("\n")
+      const wrapped = await wrapCommand(command, "/bin/zsh", config, `linked-config-sources-${process.pid}`)
+      const proc = Bun.spawnSync(["/bin/sh", "-c", wrapped], { cwd: workspace })
+      expect(proc.exitCode).toBe(0)
+      expect(proc.stderr.toString()).toMatch(/operation not permitted/i)
+      for (const { link, target } of links) expect(readlinkSync(link)).toBe(target)
+      for (const path of existing) expect(readFileSync(path, "utf8")).toBe("fixture")
+      for (const path of absent) expect(existsSync(path)).toBe(false)
       expect(readFileSync(ordinary, "utf8")).toBe("changed")
     } finally {
       if (saved === undefined) delete process.env.OPENCODE_CONFIG_DIR

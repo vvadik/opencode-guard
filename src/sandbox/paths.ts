@@ -8,6 +8,16 @@ import { resolvePackageRoot } from "../package-root.ts"
 
 const OPENCODE_CONFIG_FILES = ["opencode.json", "opencode.jsonc"]
 
+function existingConfigTarget(path: string): string | undefined {
+  try {
+    return realpathSync.native(path)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === "ENOENT" || code === "ENOTDIR") return undefined
+    throw error
+  }
+}
+
 /**
  * Paths kept read-only because they can affect future work in this session:
  * Git hooks and config, OpenCode config and plugins, and Claude's configuration.
@@ -21,15 +31,26 @@ export function protectedPaths(workspace: string, writableWorkspace = workspace)
   const roots = new Set([workspace, writableWorkspace, editTarget(workspace, true).path])
   // OpenCode 2.3.2 ConfigDiscovery checks from the session directory to the filesystem root.
   const configRoots = new Set([...roots, ...ancestorDirectories(workspace).flatMap((dir) => [dir, editTarget(dir, true).path])])
+  const projectDirs = Array.from(configRoots, (root) => join(root, ".opencode"))
+  const globalDirs = new Set([configDir, existingConfigTarget(configDir) ?? configDir])
+  const globalNames = [...OPENCODE_CONFIG_FILES, "plugin", "plugins", "AGENTS.md", basename(resolveConfigPath())]
+  const configPaths = new Set([
+    ...Array.from(configRoots).flatMap((root) => OPENCODE_CONFIG_FILES.map((name) => join(root, name))),
+    ...projectDirs,
+    ...Array.from(globalDirs).flatMap((dir) => globalNames.map((name) => join(dir, name))),
+  ])
+  // The runtime may preserve a symlink spelling when its target is outside it.
+  // Add the physical denies explicitly, including files loaded inside .opencode.
+  const configTargets = [...configPaths, ...projectDirs.flatMap((dir) => OPENCODE_CONFIG_FILES.map((name) => join(dir, name)))]
+    .map(existingConfigTarget).filter((path) => path !== undefined)
   return [...new Set([
     ...Array.from(roots).flatMap((root) => [
       join(root, ".git", "hooks"),
       join(root, ".git", "config"),
       ...claudeProtectedPaths(root),
     ]),
-    ...Array.from(configRoots).flatMap((root) => [".opencode", ...OPENCODE_CONFIG_FILES].map((name) => join(root, name))),
-    resolveConfigPath(),
-    ...[...OPENCODE_CONFIG_FILES, "plugin", "plugins", "AGENTS.md"].map((name) => join(configDir, name)),
+    ...configPaths,
+    ...configTargets,
     resolvePackageRoot(import.meta.url),
   ])]
 }

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { join, relative } from "node:path"
 import type { ToolEditor } from "@opencode/plugin/effect/tool"
 import { Tool } from "@opencode/schema/tool"
 import { Effect } from "effect"
@@ -59,6 +59,52 @@ describe("native file edit targets", () => {
     await h.edit("write", { path: "notes\\ordinary.txt", content: "fixture" }, ["notes/ordinary.txt"], "ask")
     expect(h.decided.map(({ effect }) => effect)).toEqual(["allow", "allow", "allow"])
     expect(h.prompts).toEqual([])
+  })
+
+  test("denies native edits to both spellings of linked OpenCode configs and new files below linked directories under host allow", async () => {
+    const h = await fixture()
+    const configDir = join(h.workspace, "config")
+    const parent = join(h.workspace, "fixtures")
+    const projectConfig = join(parent, "project.jsonc")
+    const projectDir = join(parent, "project-settings")
+    const nestedConfig = join(parent, "nested.json")
+    const globalConfig = join(parent, "global.jsonc")
+    const globalPlugins = join(parent, "global-plugins")
+    mkdirSync(configDir)
+    mkdirSync(projectDir, { recursive: true })
+    mkdirSync(globalPlugins)
+    for (const path of [projectConfig, nestedConfig, globalConfig]) writeFileSync(path, "{}\n")
+    const projectLink = join(h.workspace, ".opencode")
+    const projectFile = join(h.workspace, "opencode.jsonc")
+    const globalFile = join(configDir, "opencode.jsonc")
+    const globalDir = join(configDir, "plugins")
+    symlinkSync(projectDir, projectLink)
+    symlinkSync(projectConfig, projectFile)
+    symlinkSync(nestedConfig, join(projectDir, "opencode.json"))
+    symlinkSync(globalConfig, globalFile)
+    symlinkSync(globalPlugins, globalDir)
+    const saved = process.env.OPENCODE_CONFIG_DIR
+    process.env.OPENCODE_CONFIG_DIR = configDir
+    try {
+      for (const path of [projectConfig, projectFile, nestedConfig, join(projectLink, "opencode.json"), globalConfig, globalFile]) {
+        await expect(h.edit("edit", { path, oldString: "{}", newString: '{"fixture":true}' }, [relative(h.workspace, path)], "allow")).rejects.toThrow("protected path")
+        expect(readFileSync(path, "utf8")).toBe("{}\n")
+      }
+      for (const path of [projectDir, projectLink, globalPlugins, globalDir].map((dir) => join(dir, "new.txt"))) {
+        const patchText = ["*** Begin Patch", `*** Add File: ${path}`, "+fixture", "*** End Patch"].join("\n")
+        await expect(h.edit("write", { path, content: "fixture" }, [relative(h.workspace, path)], "allow")).rejects.toThrow("protected path")
+        await expect(h.edit("patch", { patchText }, [relative(h.workspace, path)], "allow")).rejects.toThrow("protected path")
+        expect(existsSync(path)).toBe(false)
+      }
+      const ordinary = join(parent, "ordinary.txt")
+      await h.edit("write", { path: ordinary, content: "fixture" }, [relative(h.workspace, ordinary)], "allow", undefined, () => writeFileSync(ordinary, "fixture"))
+      expect(readFileSync(ordinary, "utf8")).toBe("fixture")
+      expect(h.decided.map(({ effect }) => effect)).toEqual(["allow"])
+      expect(h.prompts).toEqual([])
+    } finally {
+      if (saved === undefined) delete process.env.OPENCODE_CONFIG_DIR
+      else process.env.OPENCODE_CONFIG_DIR = saved
+    }
   })
 
   test("verifies the whole patch batch and both move paths under native allow", async () => {
