@@ -280,9 +280,9 @@ export async function setupSandbox(ctx: Plugin.Context, options: SandboxOptions)
   })
   return {
     shellReview(event: PermissionEvaluation): ShellReview | undefined {
-      if (event.action !== "shell" || event.source?.type !== "tool") return
+      if ((event.action !== "shell" && event.action !== "external_directory") || event.source?.type !== "tool") return
       const key = callKey(event.sessionID, event.source.messageID, event.source.id)
-      const escape = escapes.get(key)
+      const escape = event.action === "shell" ? escapes.get(key) : undefined
       if (escape) return escape.review
       const run = runs.get(key)
       if (run) return { observed_input: run.input, native_invocation: run.invocation?.(event.sessionID) ?? null }

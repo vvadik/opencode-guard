@@ -203,7 +203,8 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
     let result: Review
     try {
       const completed = await withTimeout(async (signal, checkDeadline): Promise<Review | false> => {
-        action = actionLine(event, options.shellReview?.(event))
+        const shell = options.shellReview?.(event)
+        action = actionLine(event, shell)
         checkDeadline()
         t3 = await isT3(event.sessionID, checkDeadline)
         checkDeadline()
@@ -225,6 +226,8 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
           sessionInfo(),
         ])
         checkDeadline()
+        const linkedAction = event.action === "external_directory" || event.action === "subagent"
+        if (linkedAction) action = actionLine(event, shell, messages)
         const permissions = await rememberedPermissions(ctx.storage, event.sessionID, checkDeadline)
         checkDeadline()
         stats.contextMs = Date.now() - phaseStarted
@@ -243,7 +246,8 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
         const chatSource = session?.id !== event.sessionID ? "unverified_prompt"
           : session.parentID !== undefined ? "child_prompt"
           : session.fork !== undefined ? "fork" : "user"
-        const entries = transcriptEntries(messages, event.source?.id, config.answerSource, config.toolAnswers, config.messageAnswers, chatSource)
+        const entries = transcriptEntries(messages, event.source?.id, config.answerSource, config.toolAnswers, config.messageAnswers,
+          { chatSource, omitInFlightCalls: linkedAction })
         sandboxViolationsCount = entries.reduce((count, entry) => count + (entry.sandboxViolationsCount ?? 0), 0)
         const prompt = reviewPrompt({
           policy: config.policy,

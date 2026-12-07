@@ -11,9 +11,9 @@ import { tempDir } from "./tmp.ts"
 const AUTO = { enabled: true, model: "p/m", policy: ["Allow read-only actions."] }
 const plugin = { setup }
 
-function shellAction(prompt: string) {
+function shellAction(prompt: string, action = "shell") {
   const transcript = prompt.split("\n# Transcript\n")[1]!.split("\n# Looking at files\n")[0]!
-  return JSON.parse(transcript.trimEnd().split("\n").at(-1)!).shell
+  return JSON.parse(transcript.trimEnd().split("\n").at(-1)!)[action]
 }
 
 let autoReview: unknown
@@ -140,6 +140,27 @@ describe("the two modules wired together", () => {
         expect(h.spawned).toEqual([])
       } finally { stop() }
     }
+  })
+
+  test("reviews an external directory request with the associated native shell command and cwd", async () => {
+    const h = harness({ externalDirectory: true, shellEffect: "ask", reply: async () => "<decision>allow</decision>" })
+    const stop = await plugin.setup(h.ctx as never)
+    const outside = tempDir("external-review-workdir")
+    try {
+      h.handlers["shell.create.before"]!.push((event) => {
+        event.cwd = outside
+        event.env.GUARD_FIXTURE = "fixture environment excluded from review"
+      })
+      await h.shell("echo fixture", "Print a fixture.", { unsandboxed: false, workdir: "." })
+      expect(h.reviews).toHaveLength(1)
+      const prompt = h.reviews[0]!.prompt
+      expect(shellAction(prompt, "external_directory")).toEqual({
+        resources: [join(outside, "*")],
+        triggering_call: { tool: "shell", source: "native_shell_invocation", command: "echo fixture", cwd: outside },
+      })
+      expect(prompt).not.toContain("fixture environment excluded from review")
+      expect(h.prompts).toEqual([])
+    } finally { stop() }
   })
 
   test("auto-allows a correlated command after compatible tool input and shell environment hooks", async () => {
