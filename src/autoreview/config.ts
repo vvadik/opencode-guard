@@ -91,8 +91,11 @@ export function readEscalationMode(rawSection: unknown): "ask" | "deny" {
 export function loadAutoReview(autoReview: unknown): AutoReviewConfig | undefined {
   if (autoReview === undefined) return undefined
   if (typeof autoReview !== "object" || autoReview === null || Array.isArray(autoReview)) throw new Error("autoReview must be an object")
-  const { enabled, model, variant, policy, answerSources, escalationMode, timeoutMs = REVIEW_TIMEOUT_MS } = autoReview as Record<string, unknown>
-  if (enabled !== true) return undefined
+  const section = autoReview as Record<string, unknown>
+  if (!Object.hasOwn(section, "enabled")) return undefined
+  if (typeof section.enabled !== "boolean") throw new Error("autoReview.enabled must be a boolean")
+  if (!section.enabled) return undefined
+  const { model, variant, policy, answerSources, escalationMode, timeoutMs = REVIEW_TIMEOUT_MS } = section
   if (escalationMode !== undefined && escalationMode !== "ask" && escalationMode !== "deny") throw new Error('autoReview.escalationMode must be "ask" or "deny"')
   if (typeof timeoutMs !== "number" || !Number.isInteger(timeoutMs) || timeoutMs < 5_000 || timeoutMs > 600_000) throw new Error("autoReview.timeoutMs must be an integer from 5000 to 600000")
   if (typeof model !== "string" || !/^[^/]+\/.+/.test(model)) throw new Error('autoReview.model must look like "provider/model"')

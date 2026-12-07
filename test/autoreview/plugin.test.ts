@@ -386,11 +386,29 @@ describe("auto review module", () => {
   })
 
   test("with auto review off, leaves the request to OpenCode's own prompt", async () => {
-    for (const section of [() => undefined, () => ({ ...SECTION, enabled: false })]) {
+    for (const section of [() => undefined, () => ({ escalationMode: "deny" }), () => ({ ...SECTION, enabled: false, escalationMode: "deny" })]) {
       const h = await setup({ section })
       await h.request(edit())
       expect(h.reviews).toEqual([])
       expect(h.prompts).toEqual([{ request: edit(), alwaysAllow: true }])
+    }
+  })
+
+  test("an invalid enabled value uses ask or deny escalation without invoking the model", async () => {
+    const reason = "autoReview.enabled must be a boolean"
+    for (const mode of [undefined, "ask", "deny"] as const) {
+      const h = await setup({ section: () => ({ ...SECTION, enabled: "true", ...(mode && { escalationMode: mode }) }) })
+      const result = h.request(edit())
+      if (mode === "deny") {
+        await expect(result).rejects.toThrow(reason)
+        expect(h.prompts).toEqual([])
+        expect(h.decided[0]!.effect).toBe("deny")
+      } else {
+        await result
+        expect(h.prompts).toMatchObject([{ message: expect.stringContaining(reason), request: { save: [rememberPattern()] } }])
+      }
+      expect(h.reviews).toEqual([])
+      expect(h.storage.size).toBe(0)
     }
   })
 

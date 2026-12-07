@@ -54,6 +54,23 @@ test("doctor parses JSONC and checks models only by opt-in", () => {
   expect(optIn).toContainEqual({ name: "Review model", status: "pass", detail: "demo/local" })
 })
 
+test("doctor reports a non-boolean enabled value as a guard configuration failure", () => {
+  const { config, script, exec } = fixture()
+  script("opencode", 'test "$1" = --version || exit 9; echo opencode v2.3.2')
+  mkdirSync(config)
+  const path = join(config, "opencode-guard.json")
+  const review = { model: "demo/local", policy: ["Ask."], escalationMode: "deny" }
+  for (const autoReview of [review, { ...review, enabled: false }, { ...review, enabled: true }, { ...review, enabled: "true" }]) {
+    writeFileSync(path, JSON.stringify({ sandbox: {}, autoReview }))
+    const result = exec("doctor", "--json")
+    const invalid = "enabled" in autoReview && autoReview.enabled === "true"
+    expect(result.exitCode).toBe(invalid ? 1 : 0)
+    expect(JSON.parse(result.stdout.toString()).checks).toContainEqual({
+      name: "Guard configuration", status: invalid ? "fail" : "pass", detail: invalid ? "autoReview.enabled must be a boolean" : path,
+    })
+  }
+})
+
 const wildcard = { action: "*", resource: "*", effect: "allow" }
 const shellAllow = { action: "shell", resource: "*", effect: "allow" }
 const shellAsk = { action: "shell", resource: "*", effect: "ask" }

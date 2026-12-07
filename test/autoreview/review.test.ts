@@ -280,7 +280,14 @@ describe("withTimeout", () => {
 describe("loadAutoReview", () => {
   test("is off without the section or unless enabled", () => {
     expect(loadAutoReview(undefined)).toBeUndefined()
+    expect(loadAutoReview({ model: "p/m", escalationMode: "deny" })).toBeUndefined()
     expect(loadAutoReview({ enabled: false, model: "p/m" })).toBeUndefined()
+  })
+
+  test("requires an explicitly supplied enabled value to be a boolean", () => {
+    for (const enabled of ["true", "false", 1, 0, null, [], {}, undefined]) {
+      expect(() => loadAutoReview({ enabled, model: "p/m", policy: ["Review the action."], escalationMode: "deny" })).toThrow("autoReview.enabled must be a boolean")
+    }
   })
 
   test("reads the model and the policy lines", () => {
