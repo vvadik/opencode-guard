@@ -8,7 +8,7 @@ import type { AutoReviewOptions } from "./autoreview/index.ts"
 import { readConfigFile } from "./config.ts"
 import { modelRef } from "./model.ts"
 import { setupSandbox } from "./sandbox/index.ts"
-import { bindFileEdits, type FileEditLookup, recheckFileEditApprovals } from "./sandbox/file-edits.ts"
+import { bindFileEdits, type FileEditLookup, recheckFileEditApprovals, verifiedEditPreviewPaths } from "./sandbox/file-edits.ts"
 
 /**
  * Two modules that know nothing of each other, each with its own section of
@@ -27,7 +27,8 @@ export async function setup(ctx: Plugin.Context, requests: Pick<AutoReviewOption
   const workspace = ctx.location.directory
   const sandbox = await setupSandbox(ctx, { workspace, section: () => readConfigFile().sandbox, fileEdits })
   const stop = await setupAutoReview(ctx, { workspace, section: () => readConfigFile().autoReview,
-    unreadable: sandbox.unreadable, writeScope: sandbox.writeScope, shellReview: sandbox.shellReview, ...requests,
+    unreadable: sandbox.unreadable, writeScope: sandbox.writeScope, shellReview: sandbox.shellReview,
+    editPreviewPaths: (event) => verifiedEditPreviewPaths(fileEdits, event), ...requests,
   })
   if (fileEdits) await recheckFileEditApprovals(ctx, fileEdits)
   return stop

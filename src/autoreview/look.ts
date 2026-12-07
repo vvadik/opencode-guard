@@ -90,7 +90,7 @@ function real(path: string): string | undefined {
 }
 
 /** True when `path` is kept unreadable: under a denied path, or matching a denied glob. */
-function denied(path: string, options: LookOptions): boolean {
+export function readDenied(path: string, options: Pick<LookOptions, "home" | "denyRead">): boolean {
   return options.denyRead.some((entry) => {
     const rule = typeof entry === "string" ? removeTrailingGlobSuffix(entry) : entry.literal
     const glob = typeof entry === "string" && containsGlobChars(rule)
@@ -107,7 +107,7 @@ export function resolveReadablePath(requestPath: string, options: LookOptions): 
   // Denied as written and as resolved, before saying whether it is there.
   const full = expandLookup(requestPath, options)
   const path = real(full)
-  if (denied(full, options) || (path !== undefined && denied(path, options))) return { reason: "Not read: this path is kept unreadable." }
+  if (readDenied(full, options) || (path !== undefined && readDenied(path, options))) return { reason: "Not read: this path is kept unreadable." }
   return path === undefined ? { reason: "Not found." } : { path }
 }
 

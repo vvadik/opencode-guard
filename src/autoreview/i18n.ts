@@ -6,6 +6,7 @@ export interface Words {
   readonly autoApproved: string
   /** Why the review left the request to the user, when the model gave no reason of its own. */
   readonly noReason: string
+  readonly editPreviewWithheld: string
   readonly unreadable: string
   readonly keptLooking: (rounds: number) => string
   readonly timeout: (seconds: number) => string
@@ -15,6 +16,7 @@ export interface Words {
 export const words: Words = {
   autoApproved: "Auto-approved",
   noReason: "did not clearly allow it, and gave no reason",
+  editPreviewWithheld: "file edit preview withheld because read access could not be confirmed for every target",
   unreadable: "its answer could not be read",
   keptLooking: (rounds) => `still looking at files after ${rounds} rounds`,
   timeout: (seconds) => `no verdict within ${seconds} seconds`,

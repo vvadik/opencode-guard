@@ -69,7 +69,7 @@ describe("transcriptEntries", () => {
       [false, '{"assistant":"Reading."}'],
       [false, '{"shell":{"command":"make"},"id":1}'],
       [false, '{"outcome":"completed (unknown exit)","id":1}'],
-      [false, '{"edit":{"path":"/x"},"id":2}'],
+      [false, '{"edit":{"input_omitted":true},"id":2}'],
       [false, '{"outcome":"rejected-by-user","id":2}'],
       [false, '{"shell":{"command":"sleep 9"},"id":3}'],
       [false, '{"outcome":"interrupted","id":3}'],
@@ -199,7 +199,9 @@ describe("actionLine", () => {
       { file: "/a", patch: "+a", status: "modified" },
       { file: "b", patch: "+b", status: "added" },
     ]
-    expect(actionLine({ action: "edit", resources: ["/a", "b"], metadata: { files } })).toBe('{"edit":{"files":["/a","b"],"patch":"+a\\n+b"}}')
+    const edit = { action: "edit", resources: ["/a", "b"], metadata: { files } }
+    expect(actionLine(edit, undefined, [], true)).toBe('{"edit":{"files":["/a","b"],"patch":"+a\\n+b"}}')
+    expect(actionLine(edit)).toBe('{"edit":{"resources":["/a","b"]}}')
     expect(actionLine({ action: "webfetch", resources: ["https://x"] })).toBe('{"webfetch":{"resources":["https://x"]}}')
   })
 })

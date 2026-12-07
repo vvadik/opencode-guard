@@ -6,18 +6,19 @@ import { Tool } from "@opencode/schema/tool"
 import { Effect } from "effect"
 import { setupAutoReview } from "../../src/autoreview/index.ts"
 import { STAND_IN } from "../../src/autoreview/memory.ts"
-import { bindFileEdits, recheckFileEditApprovals } from "../../src/sandbox/file-edits.ts"
+import { bindFileEdits, recheckFileEditApprovals, verifiedEditPreviewPaths } from "../../src/sandbox/file-edits.ts"
 import { setupSandbox } from "../../src/sandbox/index.ts"
 import { harness } from "../harness.ts"
 
-async function fixture(options: Parameters<typeof harness>[0] = {}) {
+async function fixture(options: Parameters<typeof harness>[0] & { sandbox?: () => unknown; escalationMode?: "ask" | "deny" } = {}) {
   const h = harness(options)
   const bound = bindFileEdits(h.ctx.location)
-  await setupSandbox(h.ctx as never, {
-    workspace: h.workspace, section: () => ({ autoAllowEditInWritablePaths: options.reply === undefined }), fileEdits: bound.lookup,
+  const sandbox = await setupSandbox(h.ctx as never, {
+    workspace: h.workspace, section: options.sandbox ?? (() => ({ autoAllowEditInWritablePaths: options.reply === undefined })), fileEdits: bound.lookup,
   })
   const stop = options.reply ? await setupAutoReview(h.ctx as never, {
-    workspace: h.workspace, section: () => ({ enabled: true, model: "fixture/reviewer", policy: ["Test fixture."] }), unreadable: () => [],
+    workspace: h.workspace, section: () => ({ enabled: true, model: "fixture/reviewer", policy: ["Test fixture."], ...(options.escalationMode && { escalationMode: options.escalationMode }) }),
+    unreadable: sandbox.unreadable, editPreviewPaths: (event) => verifiedEditPreviewPaths(bound.lookup, event),
   }) : undefined
   await recheckFileEditApprovals(h.ctx as never, bound.lookup)
   let next = 0
@@ -156,6 +157,135 @@ describe("native file edit targets", () => {
       expect(existsSync(file)).toBe(false)
       expect(readFileSync(moved, "utf8")).toBe("changed")
       expect(h.reviews).toHaveLength(3)
+    } finally { h.stop?.() }
+  })
+})
+
+describe("file edit previews and review receipts", () => {
+  const before = "fixture previous text"
+  const after = "fixture replacement text"
+  const diff = `-${before}\n+${after}`
+  const file = (file: string, patch = diff) => ({ file, patch, status: "modified" })
+  const preview = { files: [file("closed.txt")], diff, filepath: "closed.txt" }
+  const closed = "file edit preview withheld"
+
+  test("reviews a worktree_remove permission with only its resources", async () => {
+    const h = await fixture({ answer: "always", reply: async () => "<decision>ask</decision><reason>Confirm worktree removal.</reason>" })
+    const resources = ["fixture-worktree"]
+    mkdirSync(join(h.workspace, resources[0]!))
+    const source = { type: "tool", messageID: "m", id: "remove" }
+    const details = JSON.stringify({ edit: { resources } })
+    h.ctx.session.context = async () => [{ type: "assistant", id: "m", content: [{
+      type: "tool", name: "worktree_remove", id: source.id, state: { status: "running", input: { directory: resources[0], force: false } },
+    }] }] as never
+    try {
+      await h.request({ sessionID: "s", action: "edit", resources, save: ["*"], source })
+      expect(h.reviews).toHaveLength(1)
+      const prompt = h.reviews[0]!.prompt
+      expect(prompt).toContain(`\n${details}\n\n# Looking at files`)
+      expect(prompt).not.toContain('"force":')
+      expect(h.prompts[0]).toMatchObject({ request: { resources }, alwaysAllow: true, message: "Auto review: Confirm worktree removal." })
+      expect([...h.storage.values()]).toMatchObject([{ action: "edit", resources, details }])
+    } finally { h.stop?.() }
+  })
+
+  test.each(["denyRead", "credential deny", "credential mask"] as const)("keeps %s edit previews, input and original messages out of new receipts and later model requests", async (rule) => {
+    let sandbox: unknown
+    const h = await fixture({ sandbox: () => sandbox, answer: "always", reply: async () => "<decision>allow</decision>" })
+    const target = join(h.workspace, rule === "credential mask" ? "token[1].txt" : "closed.txt")
+    sandbox = rule === "denyRead" ? { filesystem: { denyRead: [join(h.workspace, "closed.*")] } } : {
+      credentials: { files: [{ path: target, mode: rule === "credential deny" ? "deny" : "mask" }] },
+      ...(rule === "credential mask" && { network: { tlsTerminate: {} } }),
+    }
+    writeFileSync(target, before)
+    if (rule === "credential mask") symlinkSync(target, join(h.workspace, "closed.txt"))
+    const name = rule === "denyRead" ? "edit" : "write"
+    const input = name === "edit" ? { path: "closed.txt", oldString: before, newString: after } : { path: "closed.txt", content: after }
+    h.handlers["permission.evaluate"]!.unshift((event) => { if (event.metadata === preview) event.message = diff })
+    try {
+      await h.edit(name, input, ["closed.txt"], "ask", preview)
+      expect(h.reviews).toEqual([])
+      expect(h.prompts).toHaveLength(1)
+      expect(h.prompts[0]).toMatchObject({ request: { resources: ["closed.txt"] }, alwaysAllow: true, message: expect.stringContaining(closed) })
+      expect(Object.keys(h.prompts[0]!.request.metadata!)).toEqual([STAND_IN])
+      expect([...h.storage.values()]).toMatchObject([{ action: "edit", resources: ["closed.txt"], details: '{"edit":{"resources":["closed.txt"]}}', message: expect.stringContaining(closed) }])
+
+      h.ctx.session.context = async () => [{ type: "assistant", id: "m", content: [{
+        type: "tool", name, id: "edit-1", state: { status: "completed", input, metadata: preview },
+      }] }] as never
+      await h.request({ sessionID: "s", action: "shell", resources: ["pwd"] })
+      expect(h.reviews).toHaveLength(1)
+      expect(h.reviews[0]!.prompt).toContain('"decision":"always","action":"edit","resources":["closed.txt"]')
+      for (const text of [h.reviews[0]!.prompt, JSON.stringify([...h.storage.values()]), JSON.stringify(h.prompts)]) {
+        expect(text).not.toContain(before)
+        expect(text).not.toContain(after)
+      }
+    } finally { h.stop?.() }
+  })
+
+  test.each(["ask", "deny"] as const)("uses local %s for a patch with a readable hunk and a move touching a denied path", async (escalationMode) => {
+    let sandbox: unknown
+    const h = await fixture({ sandbox: () => sandbox, escalationMode, answer: "always", reply: async () => "<decision>allow</decision>" })
+    const files = [file("plain.txt", "+fixture public hunk"), file("after.txt")]
+    const metadata = { files, diff, details: { before, after } }
+    writeFileSync(join(h.workspace, "before.txt"), before)
+    writeFileSync(join(h.workspace, "plain.txt"), "fixture public hunk")
+    const resources = ["plain.txt", "before.txt", "after.txt"]
+    const patchText = ["*** Begin Patch", "*** Update File: plain.txt", "@@", "-fixture public hunk", "+fixture updated public hunk", "*** Update File: before.txt",
+      "*** Move to: after.txt", "@@", `-${before}`, `+${after}`, "*** End Patch"].join("\n")
+    try {
+      for (const end of ["before.txt", "after.txt"]) {
+        sandbox = { filesystem: { denyRead: [join(h.workspace, end)] } }
+        const result = h.edit("patch", { patchText }, resources, "ask", metadata)
+        if (escalationMode === "deny") await expect(result).rejects.toThrow(closed)
+        else await result
+      }
+      expect(h.reviews).toEqual([])
+      const count = escalationMode === "ask" ? 2 : 0
+      expect(h.prompts).toHaveLength(count)
+      expect(h.storage.size).toBe(count)
+      for (const receipt of h.storage.values()) {
+        expect(receipt.resources).toEqual(resources)
+        expect(receipt.details).toBe(JSON.stringify({ edit: { resources } }))
+      }
+      for (const text of [before, after, "fixture public hunk"]) {
+        expect(JSON.stringify([...h.storage.values()])).not.toContain(text)
+        expect(JSON.stringify(h.prompts)).not.toContain(text)
+      }
+      await expect(h.edit("patch", { patchText }, resources, "deny", metadata)).rejects.toThrow("Denied by a rule.")
+      expect(h.prompts).toHaveLength(count)
+    } finally { h.stop?.() }
+  })
+
+  test("reviews and remembers readable edit and patch diffs, including a new move destination", async () => {
+    const h = await fixture({ answer: "always", reply: async () => "<decision>ask</decision><reason>Confirm this fixture.</reason>" })
+    writeFileSync(join(h.workspace, "plain.txt"), before)
+    const patchText = ["*** Begin Patch", "*** Add File: new.txt", "+fixture new file", "*** Update File: plain.txt",
+      "*** Move to: moved.txt", "@@", `-${before}`, `+${after}`, "*** End Patch"].join("\n")
+    try {
+      await h.edit("edit", { path: "plain.txt", oldString: before, newString: after }, ["plain.txt"], "ask", { files: [file("plain.txt")] })
+      await h.edit("patch", { patchText }, ["new.txt", "plain.txt", "moved.txt"], "ask", { files: [file("new.txt", "+fixture new file"), file("moved.txt")] })
+      expect(h.reviews).toHaveLength(2)
+      for (const { prompt } of h.reviews) expect(prompt).toContain(JSON.stringify(diff).slice(1, -1))
+      expect(h.reviews[1]!.prompt).toContain("+fixture new file")
+      expect([...h.storage.values()].map(({ details }) => JSON.parse(details).edit.patch)).toEqual([diff, `+fixture new file\n${diff}`])
+    } finally { h.stop?.() }
+  })
+
+  test("does not disclose fallback details when the read policy or file edit binding is unavailable", async () => {
+    let sandbox: unknown
+    const h = await fixture({ sandbox: () => sandbox, answer: "always", reply: async () => "<decision>allow</decision>" })
+    const metadata = { details: { before }, input: { content: after } }
+    try {
+      await h.edit("write", { path: "closed.txt", content: after }, ["closed.txt"], "ask", metadata)
+      sandbox = {}
+      await h.request({ sessionID: "s", action: "edit", resources: ["closed.txt"], metadata })
+      expect(h.reviews).toEqual([])
+      expect(h.prompts.map(({ message }) => message)).toEqual([expect.stringContaining(closed), expect.stringContaining(closed)])
+      for (const text of [before, after]) {
+        expect(JSON.stringify([...h.storage.values()])).not.toContain(text)
+        expect(JSON.stringify(h.prompts)).not.toContain(text)
+      }
     } finally { h.stop?.() }
   })
 })

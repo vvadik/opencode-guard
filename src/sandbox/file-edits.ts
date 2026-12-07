@@ -16,8 +16,16 @@ type FileEdit = {
   resources: readonly string[]
   captureTargets(): boolean
   targetsUnchanged(): boolean
+  previewPaths(): readonly string[] | undefined
 }
 export type FileEditLookup = (event: PermissionEvaluation) => FileEdit | undefined
+
+export function verifiedEditPreviewPaths(lookup: FileEditLookup | undefined, event: PermissionEvaluation) {
+  const edit = lookup?.(event)
+  if (edit?.resources.length === event.resources.length && edit.resources.every((resource, i) => resource === event.resources[i])) {
+    return edit.previewPaths()
+  }
+}
 
 /** Decode targets using the same patch parser OpenCode resolves from its own dependencies. */
 async function inputPaths(tool: string, input: unknown): Promise<readonly string[]> {
@@ -62,11 +70,18 @@ export function bindFileEdits(location: { directory: string; project: { director
           return yield* new Tool.Error({ message: EDIT_TARGET_DENIED })
         }
         const call = key(context.sessionID, context.messageID, context.id)
+        const beforePreview = snapshotEditTargets(paths)
         let initial: ReturnType<typeof snapshotEditTargets>
+        const targetsUnchanged = () => initial !== undefined && isDeepStrictEqual(initial, snapshotEditTargets(paths))
         const edit: FileEdit = {
           paths, resources,
           captureTargets: () => (initial ??= snapshotEditTargets(paths)) !== undefined,
-          targetsUnchanged: () => initial !== undefined && isDeepStrictEqual(initial, snapshotEditTargets(paths)),
+          targetsUnchanged,
+          previewPaths: () => {
+            // OpenCode has already built the preview by the time it asks.
+            if (!initial || !isDeepStrictEqual(beforePreview, initial) || !targetsUnchanged()) return
+            return [...paths, ...initial.map(({ path }) => path)]
+          },
         }
         return yield* Effect.acquireUseRelease(
           Effect.sync(() => { active.set(call, edit) }),

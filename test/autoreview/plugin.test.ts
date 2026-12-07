@@ -19,7 +19,7 @@ afterEach(() => {
 /** The auto review module alone. */
 async function setup(options: Parameters<typeof harness>[0] & { section?: () => unknown; unreadable?: () => readonly string[]; t3Mode?: (sessionID: string) => T3ThreadMode | Promise<T3ThreadMode> } = {}) {
   const h = harness(options)
-  await setupAutoReview(h.ctx as never, { workspace: h.workspace, section: options.section ?? (() => SECTION), unreadable: options.unreadable ?? (() => []), ...(options.t3Mode && { t3Mode: options.t3Mode }) })
+  await setupAutoReview(h.ctx as never, { workspace: h.workspace, section: options.section ?? (() => SECTION), unreadable: options.unreadable ?? (() => []), editPreviewPaths: () => [join(h.workspace, "review-fixture.txt")], ...(options.t3Mode && { t3Mode: options.t3Mode }) })
   return h
 }
 
@@ -314,9 +314,11 @@ describe("auto review module", () => {
   test("says so when the review reaches no verdict in time", async () => {
     const timeout = review.withTimeout
     restore.push(spyOn(review, "withTimeout").mockImplementation((run, ms) => ms === review.REVIEW_TIMEOUT_MS ? Promise.resolve(undefined) : timeout(run, ms)))
-    const h = await setup()
+    const h = await setup({ answer: "always" })
     await h.request(edit())
     expect(h.prompts[0]!.message).toBe(`Auto review: no verdict within 60 seconds`)
+    expect(h.prompts[0]!.request.metadata).toEqual({ "opencode-guard.stand-in": expect.any(String) })
+    expect([...h.storage.values()]).toMatchObject([{ details: JSON.stringify({ edit: { resources: edit().resources } }) }])
   })
 
   test("deny escalation refuses undecided or broken reviews without a card", async () => {

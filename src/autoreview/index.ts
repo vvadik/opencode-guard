@@ -6,7 +6,7 @@ import type { ShellReview } from "../sandbox/escape.ts"
 import { atPath, type AutoReviewConfig, type ModelRef, loadAutoReview, readEscalationMode } from "./config.ts"
 import { words } from "./i18n.ts"
 import { logReview, type PermissionDecision, type ReviewStats } from "./log.ts"
-import { look, type ReadRule } from "./look.ts"
+import { look, readDenied, type ReadRule } from "./look.ts"
 import { isRememberPattern, memoryPrefix, rememberedPermissions, rememberPattern, STAND_IN } from "./memory.ts"
 import { Processes } from "./processes.ts"
 import { type T3ThreadMode, t3ThreadMode } from "./t3.ts"
@@ -49,6 +49,8 @@ export interface AutoReviewOptions {
   readonly section: () => unknown
   /** Paths the reviewer must not read. If absent or throwing, file access is unavailable. */
   readonly unreadable?: () => readonly ReadRule[]
+  /** The bound edit's request and physical paths, while its targets still match the preview. */
+  readonly editPreviewPaths?: (event: PermissionEvaluation) => readonly string[] | undefined
   /** The runtime's filesystem settings, as facts rather than additional permission. */
   readonly writeScope?: () => WriteScope
   readonly shellReview?: (event: PermissionEvaluation) => ShellReview | undefined
@@ -190,14 +192,27 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
     return true
   }
 
+  function canShareEditPreview(event: PermissionEvaluation): boolean {
+    try {
+      const denyRead = options.unreadable?.()
+      const paths = options.editPreviewPaths?.(event)
+      return denyRead !== undefined && !!paths?.length && paths.every((path) => !readDenied(path, { denyRead }))
+    } catch {
+      return false
+    }
+  }
+
   /** Automatic decision under one deadline. A timely T3 handoff needs no verdict. */
   async function review(event: PermissionEvaluation, config: AutoReviewConfig | Error, timeoutMs: number) {
+    // OpenCode also uses edit for resource-only checks such as worktree_remove.
+    const editHasMetadata = event.action === "edit" && event.metadata !== undefined
     const progress = reviewProgress()
     const stats: ReviewStats = { phase: "host", contextMs: 0, prepareMs: 0, promptTokens: 0, omitted: 0, truncated: 0 }
     let sandboxViolationsCount = 0
     let phaseStarted = Date.now()
     let t3 = false
     let action: string | undefined
+    let showEditPreview = false
     let result: Review
     try {
       const completed = await withTimeout(async (signal, checkDeadline): Promise<Review | false> => {
@@ -208,6 +223,7 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
         checkDeadline()
         if (t3 && await leavesToT3(event.sessionID, checkDeadline)) return false
         checkDeadline()
+        if (editHasMetadata && !canShareEditPreview(event)) return { outcome: { kind: "edit-preview-withheld" }, rounds: 0 }
         if (config instanceof Error) {
           return { outcome: { kind: "error", error: `Invalid autoReview configuration: ${truncate(config.message, 50)}` }, rounds: 0 }
         }
@@ -247,6 +263,11 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
         const entries = transcriptEntries(messages, event.source?.id, config.answerSource, config.toolAnswers, config.messageAnswers,
           { chatSource, omitInFlightCalls: linkedAction })
         sandboxViolationsCount = entries.reduce((count, entry) => count + (entry.sandboxViolationsCount ?? 0), 0)
+        if (editHasMetadata) {
+          showEditPreview = canShareEditPreview(event)
+          if (!showEditPreview) return { outcome: { kind: "edit-preview-withheld" }, rounds: 0 }
+          action = actionLine(event, shell, messages, showEditPreview)
+        }
         const prompt = reviewPrompt({
           policy: config.policy,
           cwd: workspace,
@@ -288,7 +309,7 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
       if (call.status === "running") return { ...call, ms: Date.now() - started, status: "interrupted" as const }
       return call
     })
-    return { ...result, action, t3, stats, sandboxViolationsCount, calls, lookups: progress.lookups, repairs: progress.repairs }
+    return { ...result, action, showEditPreview, t3, stats, sandboxViolationsCount, calls, lookups: progress.lookups, repairs: progress.repairs }
   }
 
   /** The line on the prompt saying why the review left the request to the user. */
@@ -296,6 +317,8 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
     switch (outcome.kind) {
       case "verdict":
         return outcome.verdict.reason || say.noReason
+      case "edit-preview-withheld":
+        return say.editPreviewWithheld
       case "unreadable":
         return say.unreadable
       case "kept-looking":
@@ -351,7 +374,8 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
       else if (event.source) approved.add(event.source.id)
       return
     }
-    const message = [event.message, `${REVIEW}${why(outcome, timeoutMs)}`].filter(Boolean).join("\n")
+    const hideEditPreview = event.action === "edit" && !done.showEditPreview
+    const message = [hideEditPreview ? undefined : event.message, `${REVIEW}${why(outcome, timeoutMs)}`].filter(Boolean).join("\n")
     if (escalationMode === "deny") {
       event.effect = "deny"
       event.message = message
@@ -386,7 +410,7 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
         // Native clients show "always" for this literal marker. It cannot
         // grant access to the request's actual resources.
         save: [rememberPattern()],
-        metadata: { ...event.metadata, [STAND_IN]: stand },
+        metadata: { ...(!hideEditPreview && event.metadata), [STAND_IN]: stand },
         ...(event.source && { source: event.source }),
       })
       // The host publishes the reply before resolving assert. Wait for our
