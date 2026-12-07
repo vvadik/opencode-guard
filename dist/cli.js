@@ -2,9 +2,13 @@
 
 // src/cli.ts
 import { spawnSync } from "node:child_process";
-import { accessSync as accessSync2, constants as constants2, existsSync, mkdirSync, readFileSync as readFileSync3, writeFileSync } from "node:fs";
+import { accessSync as accessSync2, constants as constants2, existsSync, mkdirSync, readFileSync as readFileSync3, realpathSync as realpathSync2, statSync as statSync3, writeFileSync } from "node:fs";
+import { homedir as homedir4 } from "node:os";
 import { basename as basename2, dirname as dirname4, join as join5, resolve as resolve3 } from "node:path";
 import { parseArgs } from "node:util";
+import { names, systemDirectory } from "@opencode/core/config/discovery";
+import { normalize } from "@opencode/core/config/normalize";
+import { match } from "@opencode/core/util/wildcard";
 
 // src/autoreview/config.ts
 import { homedir } from "node:os";
@@ -133,7 +137,9 @@ function resolveWrapper(metaUrl = import.meta.url) {
 }
 var moduleDirectory = dirname2(fileURLToPath2(import.meta.url));
 var WRAPPER = join3(moduleDirectory, moduleDirectory.endsWith("/sandbox") ? "../../bin/sandboxed-shell" : "../bin/sandboxed-shell");
-var HOST_ENV = new Set(["AGENT", "OPENCODE", "AI_AGENT", "OPENCODE_SESSION_ID", "OPENCODE_GUARD_COMMAND"]);
+var SESSION_ID_ENV = "OPENCODE_SESSION_ID";
+var WRAPPED_COMMAND_ENV = "OPENCODE_GUARD_COMMAND";
+var HOST_ENV = new Set(["AGENT", "OPENCODE", "AI_AGENT", SESSION_ID_ENV, WRAPPED_COMMAND_ENV]);
 
 // src/sandbox/sandbox.ts
 import { SandboxRuntimeConfigSchema } from "@anthropic-ai/sandbox-runtime/dist/sandbox/sandbox-config.js";
@@ -146,20 +152,20 @@ import { homedir as homedir3 } from "node:os";
 import { basename, dirname as dirname3, isAbsolute, join as join4, resolve as resolve2 } from "node:path";
 import { macGetMandatoryDenyEntries } from "@anthropic-ai/sandbox-runtime/dist/sandbox/macos-sandbox-utils.js";
 import { containsGlobChars, denyGlobRegex, expandTilde, globToRegex, isAtOrUnder, normalizePathForSandbox, removeTrailingGlobSuffix } from "@anthropic-ai/sandbox-runtime/dist/sandbox/sandbox-utils.js";
+var OPENCODE_CONFIG_FILES = ["opencode.json", "opencode.jsonc"];
 function protectedPaths(workspace, writableWorkspace = workspace) {
   const configDir = resolveConfigDir();
-  const roots = new Set([workspace, writableWorkspace, editTarget(workspace, true)]);
+  const roots = new Set([workspace, writableWorkspace, editTarget(workspace, true).path]);
+  const configRoots = new Set([...roots, ...ancestorDirectories(workspace).flatMap((dir) => [dir, editTarget(dir, true).path])]);
   return [...new Set([
     ...Array.from(roots).flatMap((root) => [
       join4(root, ".git", "hooks"),
       join4(root, ".git", "config"),
-      join4(root, ".opencode"),
-      join4(root, "opencode.json"),
-      join4(root, "opencode.jsonc"),
       ...claudeProtectedPaths(root)
     ]),
+    ...Array.from(configRoots).flatMap((root) => [".opencode", ...OPENCODE_CONFIG_FILES].map((name) => join4(root, name))),
     resolveConfigPath(),
-    ...["opencode.json", "opencode.jsonc", "plugins", "AGENTS.md"].map((name) => join4(configDir, name)),
+    ...[...OPENCODE_CONFIG_FILES, "plugin", "plugins", "AGENTS.md"].map((name) => join4(configDir, name)),
     resolvePackageRoot(import.meta.url)
   ])];
 }
@@ -197,14 +203,18 @@ var CLAUDE_STATE = [
   "bridge-spawn"
 ];
 var CLAUDE_SECRETS = ["seed-admin", "bridge-spawn", "ide"];
-function claudeProtectedPaths(workspace) {
-  const home = homedir3();
+function ancestorDirectories(workspace, stop) {
   const levels = [];
   for (let dir = resolve2(workspace);; dir = dirname3(dir)) {
     levels.push(dir);
-    if (dir === home || dirname3(dir) === dir)
+    if (dir === stop || dirname3(dir) === dir)
       break;
   }
+  return levels;
+}
+function claudeProtectedPaths(workspace) {
+  const home = homedir3();
+  const levels = ancestorDirectories(workspace, home);
   return [...levels.flatMap((dir) => CLAUDE_CONFIG.map((path) => join4(dir, path))), ...CLAUDE_STATE.map((path) => join4(home, ".claude", path))];
 }
 function claudeUnreadable() {
@@ -215,12 +225,11 @@ function editTarget(path, allowDirectory = false) {
   for (;; ) {
     try {
       const real = realpathSync(path);
-      const stat = statSync2(real);
-      if (stat.isDirectory() && (missing.length > 0 || allowDirectory))
-        return join4(real, ...missing);
-      if (missing.length > 0 || !stat.isFile() || stat.nlink > 1)
+      const stat = statSync2(real, { bigint: true });
+      const directory = stat.isDirectory() && (missing.length > 0 || allowDirectory);
+      if (!directory && (missing.length > 0 || !stat.isFile() || stat.nlink > 1n))
         throw new Error("Not an unambiguous edit target");
-      return real;
+      return { path: join4(real, ...missing), ancestor: real, device: stat.dev, inode: stat.ino };
     } catch (error) {
       if (error.code !== "ENOENT")
         throw error;
@@ -388,10 +397,81 @@ function auditLines(result) {
     ...new Set(result.findings.map(({ name, severity }) => `${name} (${severity})`))
   ];
 }
-function readJsonc(path) {
+function readJsonc(text) {
   const strings = /"(?:\\[\s\S]|[^"\\])*"/.source;
-  const clean = readFileSync3(path, "utf8").replace(new RegExp(`${strings}|/\\*[\\s\\S]*?\\*/|//[^\\r\\n]*`, "g"), (token) => token.startsWith("/") ? " " : token);
+  const clean = text.replace(new RegExp(`${strings}|/\\*[\\s\\S]*?\\*/|//[^\\r\\n]*`, "g"), (token) => token.startsWith("/") ? " " : token);
   return object(JSON.parse(clean.replace(new RegExp(`${strings}|,(?=\\s*[}\\]])`, "g"), (token) => token === "," ? "" : token)));
+}
+var configFiles = (dir) => names.map((name) => join5(dir, name));
+function canonical(path) {
+  try {
+    return realpathSync2(path);
+  } catch {
+    return path;
+  }
+}
+function localConfigPaths(cwd) {
+  const configHome = process.env.XDG_CONFIG_HOME || join5(homedir4(), ".config");
+  const global = resolve3(process.env.OPENCODE_CONFIG_DIR ?? join5(configHome, "opencode"));
+  const system = systemDirectory();
+  const globals = configFiles(global);
+  const configRoots = [global, system].map(canonical);
+  if (configRoots.includes(canonical(cwd)))
+    return globals;
+  const parents = [];
+  for (let dir = cwd;; dir = dirname4(dir)) {
+    parents.push(dir);
+    if (dir === dirname4(dir))
+      break;
+  }
+  parents.reverse();
+  const home = process.env.OPENCODE_TEST_HOME ?? homedir4();
+  const globalSources = [...globals, ...configFiles(system), join5(home, ".claude"), join5(home, ".agents")];
+  const excluded = new Set([...configRoots, ...globalSources.map(canonical)]);
+  const projectSource = (path) => !excluded.has(canonical(path));
+  const direct = parents.flatMap(configFiles).filter(projectSource);
+  const supplementary = parents.map((dir) => join5(dir, ".opencode")).filter(projectSource).flatMap(configFiles);
+  return [...globals, ...direct, ...supplementary];
+}
+function inspectShellPermissions(cwd) {
+  const paths = [];
+  const limitations = [];
+  let winner;
+  for (const path of localConfigPaths(cwd)) {
+    let text;
+    try {
+      if (!statSync3(path).isFile()) {
+        limitations.push(`${path} is not a regular file`);
+        continue;
+      }
+      text = readFileSync3(path, "utf8");
+    } catch (error) {
+      const code = error.code;
+      if (code !== "ENOENT" && code !== "ENOTDIR")
+        limitations.push(`${path} could not be read`);
+      continue;
+    }
+    paths.push(path);
+    if (/\{(?:env|file):[^}]+}/.test(text)) {
+      limitations.push(`${path} uses configuration substitutions`);
+      continue;
+    }
+    let raw;
+    try {
+      raw = readJsonc(text);
+    } catch {
+      throw new Error(`${path} is not a valid OpenCode JSONC document`);
+    }
+    const config = normalize(raw);
+    if (config.type === "rejected")
+      throw new Error(`${path} must contain an OpenCode configuration object`);
+    if (config.diagnostics.some(({ kind, path: [key] }) => kind === "invalid" && (key === "permissions" || key === "permission" || key === "tools")))
+      limitations.push(`${path} has invalid permission settings`);
+    const rule = config.encoded.permissions?.findLast(({ action, resource }) => match("shell", action) && /^\*+$/.test(resource));
+    if (rule)
+      winner = { path, effect: rule.effect };
+  }
+  return { paths, limitations, winner };
 }
 function doctor(checkModel, checkAudit) {
   const checks = [];
@@ -445,23 +525,19 @@ function doctor(checkModel, checkAudit) {
     return path;
   });
   check("Shell wrapper", () => resolveWrapper(import.meta.url));
-  const paths = [...new Set([resolveConfigDir(), process.cwd()].flatMap((dir) => ["opencode.json", "opencode.jsonc"].map((name) => resolve3(dir, name))))].filter(existsSync);
   check("OpenCode permissions", () => {
-    for (const path of paths) {
-      const { permissions } = readJsonc(path);
-      if (permissions === undefined)
-        continue;
-      if (!Array.isArray(permissions) || permissions.some((rule) => typeof atPath(rule, "action") !== "string" || typeof atPath(rule, "resource") !== "string" || !["allow", "ask", "deny"].some((effect) => effect === atPath(rule, "effect"))))
-        throw new Error(`${path} permissions must contain OpenCode V2 rules with action, resource and effect`);
-      const shellRule = permissions.findLast((rule) => {
-        const action = atPath(rule, "action");
-        return (action === "*" || action === "shell") && atPath(rule, "resource") === "*";
-      });
-      if (atPath(shellRule, "effect") === "allow") {
-        checks.push({ name: "Wildcard permission", status: "warn", detail: `${path} grants shell * → allow if the plugin fails to load` });
-      }
+    const { paths, limitations, winner } = inspectShellPermissions(process.cwd());
+    if (winner?.effect === "allow") {
+      checks.push({ name: "Wildcard permission", status: "warn", detail: `${winner.path} grants shell * → allow in the evaluated static files if the plugin fails to load` });
     }
-    return paths.join(", ") || "No opencode.json(c) found";
+    const rule = winner ? `Last evaluated blanket rule is shell * → ${winner.effect} (${winner.path}).` : "No evaluated blanket shell rule.";
+    const detail = `Static OpenCode 2.3.2 files in load order (${paths.join(", ") || "none found"}). ${rule}`;
+    return limitations.length ? { warning: `${detail} Incomplete static check (${limitations.join(", ")}).` } : detail;
+  });
+  checks.push({
+    name: "OpenCode permission coverage",
+    status: "warn",
+    detail: "Offline scope is top-level rules in local global and project files. Managed and system settings, explicit or inline host overrides, integrations, agent and plugin rules, and live session or saved permissions are unassessed."
   });
   if (checkModel)
     check("Review model", () => {
