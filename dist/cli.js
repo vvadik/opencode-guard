@@ -46,9 +46,14 @@ function loadAutoReview(autoReview) {
     return;
   if (typeof autoReview !== "object" || autoReview === null || Array.isArray(autoReview))
     throw new Error("autoReview must be an object");
-  const { enabled, model, variant, policy, answerSources, escalationMode, timeoutMs = REVIEW_TIMEOUT_MS } = autoReview;
-  if (enabled !== true)
+  const section = autoReview;
+  if (!Object.hasOwn(section, "enabled"))
     return;
+  if (typeof section.enabled !== "boolean")
+    throw new Error("autoReview.enabled must be a boolean");
+  if (!section.enabled)
+    return;
+  const { model, variant, policy, answerSources, escalationMode, timeoutMs = REVIEW_TIMEOUT_MS } = section;
   if (escalationMode !== undefined && escalationMode !== "ask" && escalationMode !== "deny")
     throw new Error('autoReview.escalationMode must be "ask" or "deny"');
   if (typeof timeoutMs !== "number" || !Number.isInteger(timeoutMs) || timeoutMs < 5000 || timeoutMs > 600000)
@@ -153,19 +158,37 @@ import { basename, dirname as dirname3, isAbsolute, join as join4, resolve as re
 import { macGetMandatoryDenyEntries } from "@anthropic-ai/sandbox-runtime/dist/sandbox/macos-sandbox-utils.js";
 import { containsGlobChars, denyGlobRegex, expandTilde, globToRegex, isAtOrUnder, normalizePathForSandbox, removeTrailingGlobSuffix } from "@anthropic-ai/sandbox-runtime/dist/sandbox/sandbox-utils.js";
 var OPENCODE_CONFIG_FILES = ["opencode.json", "opencode.jsonc"];
+function existingConfigTarget(path) {
+  try {
+    return realpathSync.native(path);
+  } catch (error) {
+    const code = error.code;
+    if (code === "ENOENT" || code === "ENOTDIR")
+      return;
+    throw error;
+  }
+}
 function protectedPaths(workspace, writableWorkspace = workspace) {
   const configDir = resolveConfigDir();
   const roots = new Set([workspace, writableWorkspace, editTarget(workspace, true).path]);
   const configRoots = new Set([...roots, ...ancestorDirectories(workspace).flatMap((dir) => [dir, editTarget(dir, true).path])]);
+  const projectDirs = Array.from(configRoots, (root) => join4(root, ".opencode"));
+  const globalDirs = new Set([configDir, existingConfigTarget(configDir) ?? configDir]);
+  const globalNames = [...OPENCODE_CONFIG_FILES, "plugin", "plugins", "AGENTS.md", basename(resolveConfigPath())];
+  const configPaths = new Set([
+    ...Array.from(configRoots).flatMap((root) => OPENCODE_CONFIG_FILES.map((name) => join4(root, name))),
+    ...projectDirs,
+    ...Array.from(globalDirs).flatMap((dir) => globalNames.map((name) => join4(dir, name)))
+  ]);
+  const configTargets = [...configPaths, ...projectDirs.flatMap((dir) => OPENCODE_CONFIG_FILES.map((name) => join4(dir, name)))].map(existingConfigTarget).filter((path) => path !== undefined);
   return [...new Set([
     ...Array.from(roots).flatMap((root) => [
       join4(root, ".git", "hooks"),
       join4(root, ".git", "config"),
       ...claudeProtectedPaths(root)
     ]),
-    ...Array.from(configRoots).flatMap((root) => [".opencode", ...OPENCODE_CONFIG_FILES].map((name) => join4(root, name))),
-    resolveConfigPath(),
-    ...[...OPENCODE_CONFIG_FILES, "plugin", "plugins", "AGENTS.md"].map((name) => join4(configDir, name)),
+    ...configPaths,
+    ...configTargets,
     resolvePackageRoot(import.meta.url)
   ])];
 }
