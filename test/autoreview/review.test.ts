@@ -233,7 +233,7 @@ describe("reviewPrompt", () => {
       "# The user's rules\n1. Rule.\n\n# The session",
       "Working directory: /w\nHome directory: /h",
       '# Transcript\n{"user":"hi"}\n{"edit":{}}\n\n# Looking at files',
-      '<read path="PATH"/> reads a text file',
+      '<read path="PATH"/> reads a text file. Only complete lines from the first 256 KiB are available.',
       "# Answer",
       "<decision>ask</decision><reason>one short sentence</reason>",
     ].map((part) => prompt.indexOf(part))

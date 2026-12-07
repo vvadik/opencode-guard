@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { look, parseLookups, READ_LINES } from "../../src/autoreview/look.ts"
+import { look, parseLookups, READ_BYTES, READ_LINES } from "../../src/autoreview/look.ts"
 import { tempDir } from "../tmp.ts"
 
 describe("parseLookups", () => {
@@ -95,5 +95,34 @@ describe("look", () => {
     const lines = look({ kind: "read", path: "long" }, options).split("\n")
     expect(lines).toHaveLength(READ_LINES + 1)
     expect(lines.at(-1)).toBe("… more below; read again with a later offset")
+  })
+
+  test("offers another offset only for complete lines within the byte limit", () => {
+    const { cwd, options } = setup()
+    const suffix = "\nsecond\nthird\n"
+    const prefix = "x".repeat(READ_BYTES - suffix.length) + suffix
+    const path = "capped"
+    writeFileSync(join(cwd, path), prefix + "outside the read limit\n")
+    const boundary = "… lookup reads only the first 256 KiB. Offsets cannot read beyond this limit."
+    expect(look({ kind: "read", path, offset: 2, limit: 1 }, options)).toBe([
+      "2: second",
+      '… more complete lines are available within the byte limit. Use offset="3" to continue.',
+      boundary,
+    ].join("\n"))
+    expect(look({ kind: "read", path, offset: 3 }, options)).toBe(`3: third\n${boundary}`)
+    expect(look({ kind: "read", path, offset: 4 }, options)).toBe(boundary)
+
+    // An entire file of exactly READ_BYTES can end with a complete, unterminated line.
+    writeFileSync(join(cwd, path), "x" + prefix.slice(0, -1))
+    expect(look({ kind: "read", path, offset: 3 }, options)).toBe("3: third")
+  })
+
+  test("identifies a long line cut off at the byte boundary", () => {
+    const { cwd, options } = setup()
+    const path = "long-line"
+    writeFileSync(join(cwd, path), "x".repeat(READ_BYTES - 1) + "é\nnext line\n")
+    const boundary = "… lookup reads only the first 256 KiB. Offsets cannot read beyond this limit. Line 1 crosses the limit and was omitted."
+    expect(look({ kind: "read", path }, options)).toBe(boundary)
+    expect(look({ kind: "read", path, offset: 2 }, options)).toBe(boundary)
   })
 })

@@ -147,9 +147,18 @@ export function look(lookup: Lookup, options: LookOptions): string {
   const buffer = readBytes(path, Math.min(stat.size, READ_BYTES))
   if (buffer.subarray(0, 8192).includes(0)) return "Not read: a binary file."
   const lines = buffer.toString().split("\n")
-  if (stat.size > READ_BYTES) lines.pop()
+  const capped = buffer.length === READ_BYTES && stat.size > READ_BYTES
+  const partialLine = capped && lines.pop() !== ""
   const first = Math.max(1, lookup.offset ?? 1)
   const shown = lines.slice(first - 1, first - 1 + (lookup.limit ?? READ_LINES))
-  const rest = lines.length - (first - 1 + shown.length)
-  return [...shown.map((line, i) => `${first + i}: ${line}`), ...(rest > 0 || stat.size > READ_BYTES ? ["… more below; read again with a later offset"] : [])].join("\n")
+  const next = first + shown.length
+  const result = shown.map((line, i) => `${first + i}: ${line}`)
+  if (next <= lines.length) result.push(capped
+    ? `… more complete lines are available within the byte limit. Use offset="${next}" to continue.`
+    : "… more below; read again with a later offset")
+  if (capped) {
+    const omitted = partialLine ? ` Line ${lines.length + 1} crosses the limit and was omitted.` : ""
+    result.push(`… lookup reads only the first ${READ_BYTES / 1024} KiB. Offsets cannot read beyond this limit.${omitted}`)
+  }
+  return result.join("\n")
 }
