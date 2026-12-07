@@ -207,8 +207,8 @@ describe("actionLine", () => {
 })
 
 describe("reviewPrompt", () => {
-  test("presents existing receipts as approvals with earlier card context, without rewriting stored evidence", () => {
-    const receipt = Object.freeze({ requestID: "per_approved", action: "edit", resources: ["/outside/generator.js"], details: '{"edit":{"patch":"+old implementation"}}', message: "No user authorization for this target." })
+  test("presents shell receipts as approvals with earlier card context, without rewriting stored evidence", () => {
+    const receipt = Object.freeze({ requestID: "per_approved", action: "shell", resources: ["pwd"], details: '{"shell":{"command":"pwd"}}', message: "No user authorization for this target." })
     const prompt = reviewPrompt({ policy: "Only the user's own authorization permits outside writes.", cwd: "/work", instructions: [], transcript: '{"user":"Continue the migration."}', action: '{"edit":{"files":["/outside/generator.js"],"patch":"+new validation"}}', permissions: [receipt] })
     const memory = prompt.slice(prompt.indexOf("# Remembered permission decisions"), prompt.indexOf("# Transcript"))
     const line = memory.split("\n").find((line) => line.startsWith('{"user":'))!

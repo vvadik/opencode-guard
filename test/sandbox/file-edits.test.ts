@@ -5,7 +5,7 @@ import type { ToolEditor } from "@opencode/plugin/effect/tool"
 import { Tool } from "@opencode/schema/tool"
 import { Effect } from "effect"
 import { setupAutoReview } from "../../src/autoreview/index.ts"
-import { STAND_IN } from "../../src/autoreview/memory.ts"
+import { memoryPrefix, STAND_IN } from "../../src/autoreview/memory.ts"
 import { bindFileEdits, recheckFileEditApprovals, verifiedEditPreviewPaths } from "../../src/sandbox/file-edits.ts"
 import { setupSandbox } from "../../src/sandbox/index.ts"
 import { harness } from "../harness.ts"
@@ -269,6 +269,56 @@ describe("file edit previews and review receipts", () => {
       for (const { prompt } of h.reviews) expect(prompt).toContain(JSON.stringify(diff).slice(1, -1))
       expect(h.reviews[1]!.prompt).toContain("+fixture new file")
       expect([...h.storage.values()].map(({ details }) => JSON.parse(details).edit.patch)).toEqual([diff, `+fixture new file\n${diff}`])
+    } finally { h.stop?.() }
+  })
+
+  test("omits an old edit receipt's preview and card details from an unrelated review", async () => {
+    const storage = new Map()
+    let sandbox: unknown
+    const h = await fixture({ storage, sandbox: () => sandbox, reply: async () => "<decision>allow</decision>" })
+    sandbox = { filesystem: { denyRead: [join(h.workspace, "closed.txt")] } }
+    const requestID = "per_old"
+    const key = `${memoryPrefix("s")}${requestID}`
+    const receipt = { requestID, action: "edit", resources: ["closed.txt"], details: JSON.stringify({ edit: { files: ["closed.txt"], patch: diff } }), message: "fixture old card text" }
+    storage.set(key, receipt)
+    writeFileSync(join(h.workspace, "closed.txt"), before)
+    try {
+      await h.request({ sessionID: "s", action: "shell", resources: ["pwd"] })
+      expect(h.reviews).toHaveLength(1)
+      const prompt = h.reviews[0]!.prompt
+      for (const text of [before, after, receipt.message]) expect(prompt).not.toContain(text)
+      expect(prompt).toContain('"decision":"always","action":"edit","resources":["closed.txt"]')
+      expect(prompt).toContain('"approved_request":{"requestID":"per_old","action":"edit","resources":["closed.txt"],"details_withheld":true}')
+      expect([...storage]).toEqual([[key, receipt]])
+    } finally { h.stop?.() }
+  })
+
+  test("keeps a new Always receipt's text out of later reviews after read access changes", async () => {
+    let sandbox: unknown = {}
+    const cardText = "fixture new card text"
+    const replies = [`<decision>ask</decision><reason>${cardText}</reason>`, "<decision>allow</decision>", "<decision>allow</decision>"]
+    const h = await fixture({ sandbox: () => sandbox, answer: "always", reply: async () => replies.shift()! })
+    const target = join(h.workspace, "closed.txt")
+    writeFileSync(target, before)
+    writeFileSync(join(h.workspace, "ordinary.txt"), "fixture ordinary original")
+    try {
+      await h.edit("edit", { path: "closed.txt", oldString: before, newString: after }, ["closed.txt"], "ask", preview)
+      expect(h.reviews[0]!.prompt).toContain(JSON.stringify(diff).slice(1, -1))
+      const saved = structuredClone([...h.storage])
+      expect(saved.map(([, receipt]) => receipt)).toMatchObject([{ details: expect.stringContaining(before), message: expect.stringContaining(cardText) }])
+      sandbox = { credentials: { files: [{ path: target, mode: "deny" }] } }
+      await h.request({ sessionID: "s", action: "shell", resources: ["pwd"] })
+      const ordinaryDiff = "-fixture ordinary original\n+fixture ordinary updated"
+      await h.edit("edit", { path: "ordinary.txt", oldString: "fixture ordinary original", newString: "fixture ordinary updated" },
+        ["ordinary.txt"], "ask", { files: [file("ordinary.txt", ordinaryDiff)] })
+      expect(h.reviews).toHaveLength(3)
+      expect(h.reviews[2]!.prompt).toContain(JSON.stringify(ordinaryDiff).slice(1, -1))
+      for (const { prompt } of h.reviews.slice(1)) {
+        for (const text of [before, after, cardText]) expect(prompt).not.toContain(text)
+        expect(prompt).toContain('"decision":"always","action":"edit","resources":["closed.txt"]')
+        expect(prompt).toContain('"details_withheld":true')
+      }
+      expect([...h.storage]).toEqual(saved)
     } finally { h.stop?.() }
   })
 
