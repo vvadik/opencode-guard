@@ -1,6 +1,6 @@
 {
   "name": "opencode-guard",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "exports": {
@@ -11,11 +11,11 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "if command -v bun >/dev/null 2>&1; then bun scripts/build.ts; else BUN_BE_BUN=1 opencode scripts/build.ts; fi",
+    "build:dist": "if command -v bun >/dev/null 2>&1; then bun scripts/build.ts; else BUN_BE_BUN=1 opencode scripts/build.ts; fi",
     "test": "if command -v bun >/dev/null 2>&1; then bun test; else BUN_BE_BUN=1 opencode test; fi",
     "audit": "node dist/cli.js audit --self",
     "audit:prod": "node dist/cli.js audit --self --prod",
-    "check": "npm run typecheck && npm run build && npm test"
+    "check": "npm run typecheck && npm run build:dist && npm test"
   },
   "dependencies": {
     "@anthropic-ai/sandbox-runtime": "0.0.78",
@@ -44,7 +44,9 @@
     "dist/",
     "bin/",
     "README.md",
-    "README.zh-CN.md"
+    "README.en.md",
+    "docs/sandbox.md",
+    "docs/autoreview.md"
   ],
   "peerDependencies": {
     "@opencode/plugin": ">=2.3.2",
