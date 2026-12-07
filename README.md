@@ -1,6 +1,6 @@
 # opencode-guard
 
-[English documentation](README.en.md)
+[English documentation](README.en.md) · [Параметры и примеры](#настройка-opencode-guardjson)
 
 Плагин для OpenCode на macOS. Прямые вызовы инструмента `shell` выполняются под системной песочницей Seatbelt. Для `edit`, `write` и `patch` плагин проверяет файловые цели до записи. Опциональное авторевью передаёт модели запросы, для которых OpenCode запросил бы решение пользователя.
 
@@ -8,14 +8,25 @@
 
 ## Установка через OpenCode
 
-Для версий начиная с **v0.1.1** подключите GitHub-репозиторий с диапазоном стабильных тегов. Пакет уже содержит собранные серверный и TUI-модули. Публикация в npm registry для этого способа не требуется.
+Подключите GitHub-репозиторий с диапазоном стабильных тегов. Пакет уже содержит собранные серверный и TUI-модули. Публикация в npm registry для этого способа не требуется.
 
 ```sh
 opencode plugin add 'github:vvadik/opencode-guard#semver:*'
 opencode plugin list
 ```
 
-Команда `add` устанавливает зависимости и записывает источник в глобальный список `plugins`. Для существующей установки guard проверьте, что в списке осталась одна его декларация. В `opencode.json` рекомендуется оставить `shell` и `edit` с эффектом `ask` и задать `experimental.full_codemode: false`. Пример конфигурации хоста приведён ниже.
+Команда `add` устанавливает зависимости и добавляет источник в `plugins`. Пример настроек хоста в `opencode.json` или `opencode.jsonc`. Сохраните остальные плагины и правила своей конфигурации.
+
+```json
+{
+  "plugins": ["github:vvadik/opencode-guard#semver:*"],
+  "permissions": [
+    { "action": "shell", "resource": "*", "effect": "ask" },
+    { "action": "edit", "resource": "*", "effect": "ask" }
+  ],
+  "experimental": { "full_codemode": false }
+}
+```
 
 Для первого запуска создайте `opencode-guard.json` в каталоге конфигурации OpenCode:
 
@@ -35,38 +46,26 @@ opencode plugin update 'github:vvadik/opencode-guard#semver:*'
 
 `#semver:*` выбирает старший стабильный Git-тег по SemVer. OpenCode сравнивает Git-ревизии; команду `update` запускает пользователь. Новые коммиты в `main` без нового тега не обновляют плагин. Источником служит дерево тега, поэтому для установки не требуется скачивать release asset или запускать отдельный обновлятор.
 
-**Совместимость с v0.1.0.** До публикации первого тега с исправлением используйте проверенный источник `github:vvadik/opencode-guard#dist` в тех же командах или архив ниже. У исходного тега `v0.1.0` есть npm-скрипт `build`, который вызывает ошибку подготовки Git-зависимости в OpenCode 2.3.2. Ветка `#dist` отслеживает свою вершину, включая изменения без нового тега.
-
 ## Установка из релиза
 
-Для версии `v0.1.0` нужны Node.js, npm и GitHub CLI. Выполните команды в пустом каталоге. Архив содержит собранные серверный и TUI-модули, CLI и shell-обёртку. npm устанавливает зависимости пакета. [Релизы и контрольные суммы](https://github.com/vvadik/opencode-guard/releases)
+Для установки из архива нужны Node.js, npm и GitHub CLI. Выполните команды в пустом каталоге. Архив содержит собранные серверный и TUI-модули, CLI и shell-обёртку. npm устанавливает зависимости пакета. [Релизы и контрольные суммы](https://github.com/vvadik/opencode-guard/releases)
 
 ```sh
-tag=v0.1.0
+tag=$(gh release view --repo vvadik/opencode-guard --json tagName --jq .tagName)
 archive="opencode-guard-${tag#v}.tgz"
 gh release download "$tag" --repo vvadik/opencode-guard --pattern "$archive" --pattern SHA256SUMS
 shasum -a 256 -c SHA256SUMS &&
   npm install --prefix "$HOME/.local/share/opencode-guard-releases/$tag" \
     --ignore-scripts --no-audit --no-fund "./$archive"
+realpath "$HOME/.local/share/opencode-guard-releases/$tag/node_modules/opencode-guard"
 ```
 
-Добавьте абсолютный путь установленного пакета в список `plugins` в `opencode.json` или `opencode.jsonc`. Объедините пример с существующими настройками, сохранив остальные плагины и правила. `shell: ask` и `edit: ask` оставляют запрос на подтверждение у OpenCode, в том числе если guard не загрузится.
-
-```json
-{
-  "plugins": ["/Users/USERNAME/.local/share/opencode-guard-releases/v0.1.0/node_modules/opencode-guard"],
-  "permissions": [
-    { "action": "shell", "resource": "*", "effect": "ask" },
-    { "action": "edit", "resource": "*", "effect": "ask" }
-  ],
-  "experimental": { "full_codemode": false }
-}
-```
+Укажите выведенный абсолютный путь в массиве `plugins` вместо Git-источника guard. Остальные записи сохраните.
 
 Инициализация и проверка:
 
 ```sh
-guard="$HOME/.local/share/opencode-guard-releases/v0.1.0/node_modules/opencode-guard/dist/cli.js"
+guard="$HOME/.local/share/opencode-guard-releases/$tag/node_modules/opencode-guard/dist/cli.js"
 node "$guard" init
 node "$guard" doctor --json
 opencode plugin list
@@ -81,7 +80,108 @@ opencode plugin list
 | npm-пакет или Git-спецификатор | OpenCode проверяет доступность новой версии в фоне. `opencode plugin check <target>` запрашивает проверку, `opencode plugin update <target>` устанавливает обновление выбранного пакета. |
 | Локальный каталог релизного пакета | OpenCode загружает файлы по указанному пути. Для перехода на новый релиз установите его архив в отдельный каталог по инструкции выше и замените путь guard в `plugins`. Предыдущий каталог можно использовать для отката. |
 
-На машине, где отдельно установлен помощник `opencode-guard-update`, команда `opencode-guard-update --check` сравнивает установленную версию с последним стабильным GitHub Release. Команда `opencode-guard-update` проверяет контрольную сумму, устанавливает пакет и переключает путь. Этот помощник не входит в архив плагина.
+## Настройка `opencode-guard.json`
+
+Плагин перечитывает настройки при обработке запросов. Для shell обязателен раздел `sandbox`. Пустой объект `{}` включает значения по умолчанию. Секция `autoReview` опциональна. Параметры `plugins`, `permissions` и `experimental` принадлежат самому OpenCode и задаются отдельно в `opencode.json(c)`.
+
+### `sandbox`
+
+Для списков в таблице `[]` означает отсутствие пользовательских записей. Встроенные разрешения и обязательные запреты описаны в [контракте песочницы](docs/sandbox.md).
+
+| Поле | Тип | По умолчанию | Действие |
+|---|---|---|---|
+| `autoAllowBashIfSandboxed` | `boolean` | `true` | При `true` обычный `shell → ask` может пройти без карточки и авторевью, если guard подтвердил запуск в Seatbelt. `false` оставляет решение правилам OpenCode. |
+| `autoAllowEditInWritablePaths` | `boolean` | `false` | При `true` файловый `ask` разрешается автоматически, если проверены все цели и каждая доступна для записи. Защищённая цель блокирует весь вызов. |
+| `filesystem.allowWrite` | `string[]` | `[]` | Дополнительные пути записи для shell. Каталог сессии добавляется автоматически. При включённом файловом авторазрешении этот список используется и для правок. |
+| `filesystem.denyWrite` | `string[]` | `[]` | Запреты записи внутри разрешённой области. Имеют приоритет над `allowWrite`. Для файловых инструментов исключают авторазрешение по writable-путям. |
+| `filesystem.denyRead` | `string[]` | `[]` | Закрывает чтение для shell и ревьюера. Поддерживает пути и glob-шаблоны. Относительные правила отсчитываются от рабочего каталога процесса OpenCode. |
+| `filesystem.allowRead` | `string[]` | `[]` | Исключения для shell внутри областей `denyRead`. Ревьюер продолжает применять `denyRead` к своим чтениям и файловому diff. |
+| `network.allowedDomains` | `string[]` | `[]` | Домены для управляемого прокси, например `registry.npmjs.org:443`. Пустой список закрывает внешний доступ. Допустим шаблон `*.example.org`. |
+| `network.deniedDomains` | `string[]` | `[]` | Блокирует совпадающий домен даже при разрешении в `allowedDomains`. Например, `admin.example.org` внутри `*.example.org`. |
+| `network.unrestricted` | `boolean` | `false` | `true` разрешает внешнюю сеть напрямую. При этом оба списка доменов нужно опустить, включая пустые списки. |
+| `network.allowUnixSockets` | `string[]` | `[]` | Пути Unix-сокетов, доступных процессу на macOS. Используйте для конкретного локального сервиса. |
+| `network.allowAllUnixSockets` | `boolean` | `false` | Разрешает доступ ко всем Unix-сокетам. Для выбора отдельных сокетов используйте `allowUnixSockets`. |
+| `network.allowLocalBinding` | `boolean` | `false` | Разрешает процессу открыть слушающий локальный порт, например для dev-сервера. |
+| `allowPty` | `boolean` | `false` | Разрешает псевдотерминалы для команд в песочнице macOS. |
+| `credentials.files` | `object[]` | `[]` | Файлы с учётными данными. Запись содержит `path` и `mode` (`deny` или `mask`). Ревьюер закрывает исходное содержимое в обоих режимах. |
+
+### `autoReview`
+
+| Поле | Тип | По умолчанию | Действие |
+|---|---|---|---|
+| `enabled` | `boolean` | `false` | `true` включает модель для оставшихся `ask`. При `false` или отсутствии поля отвечает OpenCode. Строка `"true"` — ошибка конфигурации. |
+| `model` | `string` | — | Обязателен при `enabled: true`. Идентификатор доступной в OpenCode модели в формате `provider/model`. |
+| `variant` | `string` | — | Имя варианта выбранной модели. При отсутствии используется её вариант по умолчанию. |
+| `policy` | `string[]` | — | Обязателен при включённом ревью. Массив минимум из одной строки с правилами принятия решения. Эти правила передаются модели. |
+| `escalationMode` | `string` | `"ask"` | `ask` открывает карточку при неопределённом результате, ошибке или таймауте. `deny` отклоняет такое действие без карточки. Явный вердикт модели `allow` разрешает действие в обоих режимах. |
+| `timeoutMs` | `integer` | `60000` | Общий бюджет автоматической проверки в миллисекундах, от `5000` до `600000`. Время ответа человека на карточку считается отдельно. |
+| `answerSources` | `array` | `[]` | Дополнительные источники ответов пользователя: шаблон shell-команды, объект `tool`/`answerPath` с опциональным `when` или объект `message` с ключом метаданных интерфейса. |
+
+### Сборка с доступом к npm и кэшу
+
+Команды могут обращаться к npm по HTTPS и записывать результаты в каталог кэша. Его подкаталог `reference` остаётся закрытым для записи из shell. Файловые правки в разрешённой части кэша могут пройти без карточки. Для проекта в `~/work/example` чтение файлов `.env` и `.env.*` закрыто, включая вложенные каталоги. Замените путь на каталог своего проекта.
+
+```json
+{
+  "sandbox": {
+    "network": {
+      "allowedDomains": ["registry.npmjs.org:443"]
+    },
+    "filesystem": {
+      "allowWrite": ["~/Library/Caches/project-build"],
+      "denyWrite": ["~/Library/Caches/project-build/reference"],
+      "denyRead": [
+        "~/work/example/**/.env",
+        "~/work/example/**/.env.*"
+      ]
+    },
+    "autoAllowEditInWritablePaths": true
+  }
+}
+```
+
+### Авторевью в сессии без оператора
+
+Замените `provider/model` на модель из `opencode models`. При нативных правилах `shell → ask` команды поступают на ревью, включая обычные команды внутри песочницы. Внешняя сеть для shell закрыта. Если модель запросит согласие или не ответит за 30 секунд, действие будет отклонено.
+
+```json
+{
+  "sandbox": {
+    "autoAllowBashIfSandboxed": false,
+    "network": {
+      "allowedDomains": []
+    }
+  },
+  "autoReview": {
+    "enabled": true,
+    "model": "provider/model",
+    "policy": [
+      "Разрешай чтение файлов проекта.",
+      "Запрашивай согласие перед изменением файлов вне workspace."
+    ],
+    "escalationMode": "deny",
+    "timeoutMs": 30000
+  }
+}
+```
+
+### Ответы пользователя из карточки инструмента
+
+Добавьте это поле в настроенную секцию `autoReview`, если используете указанный инструмент. Guard проверяет имя инструмента, условие `when` и подтверждённый ответ по `answerPath`. Простое отображение карточки согласия не даёт. [Форматы источников ответов](docs/autoreview.md)
+
+```json
+{
+  "answerSources": [
+    {
+      "tool": "openchamber_render",
+      "answerPath": "data.answer",
+      "when": {
+        "parameters.awaitAnswer": true
+      }
+    }
+  ]
+}
+```
 
 ## Разрешения и границы защиты
 
@@ -107,21 +207,6 @@ OpenCode выполняет файловые операции вне Seatbelt. G
 
 ### Авторевью
 
-Для включения задайте секцию `autoReview` в `opencode-guard.json`. Замените `provider/model` на идентификатор доступной модели.
-
-```json
-{
-  "sandbox": { "network": { "allowedDomains": [] } },
-  "autoReview": {
-    "enabled": true,
-    "model": "provider/model",
-    "policy": ["Запрашивай отдельное согласие на публикацию изменений."],
-    "escalationMode": "ask",
-    "timeoutMs": 60000
-  }
-}
-```
-
 `enabled` принимает только JSON boolean. При `escalationMode: "deny"` отсутствие определённого вердикта приводит к отказу без карточки. При `"ask"` решение принимает пользователь. Guard проверяет доступность файлового diff для ревьюера до его передачи модели. Для закрытого или неподтверждённого preview применяется локальный `ask` или `deny`. Старые diff из сохранённых подтверждений `edit` в последующие запросы модели не включаются. Оценка намерения пользователя остаётся решением модели. [Контекст, память согласий, таймауты и журнал](docs/autoreview.md)
 
 ## Диагностика и сборка
@@ -133,6 +218,6 @@ OpenCode выполняет файловые операции вне Seatbelt. G
 
 ## Подготовка тега
 
-Перед выпуском задайте версию в `package.json`, выполните `npm run check` и проверьте `npm pack --dry-run`. В коммит версии должны входить актуальные `dist/`, исполняемая обёртка `bin/sandboxed-shell`, лицензия runtime и обе версии README. Сборка запускается явно через `npm run build:dist`. Наличие `scripts.build`, хуков установки или подготовки в корневом манифесте снова включит подготовку Git-зависимости в OpenCode 2.3.2.
+Перед выпуском задайте версию в `package.json`, выполните `npm run check` и проверьте `npm pack --dry-run`. В коммит версии должны входить актуальные `dist/`, исполняемая обёртка `bin/sandboxed-shell`, лицензия runtime и обе версии README. Сборка запускается явно через `npm run build:dist`. Для нативной установки по тегу оставляйте корневой манифест без `scripts.build` и хуков подготовки Git-зависимостей.
 
 Создавайте стабильный тег `vMAJOR.MINOR.PATCH` на проверенном коммите с совпадающей версией пакета. Нативный клиент видит такой тег сразу после его отправки в GitHub и не проверяет статус страницы Release. Для установки из архивов приложите к GitHub Release `opencode-guard-<версия>.tgz` и `SHA256SUMS`.

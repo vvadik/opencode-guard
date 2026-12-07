@@ -1,19 +1,32 @@
 # opencode-guard
 
-[Документация на русском](README.md)
+[Документация на русском](README.md) · [Parameters and examples](#configure-opencode-guardjson)
 
 opencode-guard runs OpenCode’s direct `shell` tool under macOS Seatbelt, checks file targets for `edit`, `write` and `patch`, and optionally submits permission requests to a review model. The tested host is OpenCode 2.3.2 with `experimental.full_codemode` disabled. The minimum host version is 2.3.2. The build pins `@anthropic-ai/sandbox-runtime` to 0.0.78.
 
 ## Install through OpenCode
 
-Starting with **v0.1.1**, install the prebuilt package from stable GitHub tags using OpenCode’s native Git package support. An npm registry publication is optional.
+Install the prebuilt package from stable GitHub tags using OpenCode’s native Git package support. An npm registry publication is optional.
 
 ```sh
 opencode plugin add 'github:vvadik/opencode-guard#semver:*'
 opencode plugin list
 ```
 
-The host installs the dependencies and registers the source in the global `plugins` list. Keep one guard declaration when switching from an earlier installation. Configure native `shell` and `edit` permissions and `experimental.full_codemode` as in the example below. For a first run, create `opencode-guard.json` in the OpenCode config directory:
+`add` installs the package dependencies and registers its source in `plugins`. The following host settings belong in `opencode.json` or `opencode.jsonc`. Keep any other plugin declarations and permission rules.
+
+```json
+{
+  "plugins": ["github:vvadik/opencode-guard#semver:*"],
+  "permissions": [
+    { "action": "shell", "resource": "*", "effect": "ask" },
+    { "action": "edit", "resource": "*", "effect": "ask" }
+  ],
+  "experimental": { "full_codemode": false }
+}
+```
+
+For a first run, create `opencode-guard.json` in the OpenCode configuration directory:
 
 ```json
 {
@@ -29,36 +42,24 @@ opencode plugin update 'github:vvadik/opencode-guard#semver:*'
 
 `#semver:*` selects the highest stable Git tag by semantic version. OpenCode compares Git revisions and installs the update on request. Untagged changes to `main` do not advance this source. This route installs from the Git tree and uses OpenCode’s own updater.
 
-**v0.1.0 compatibility.** Until the first fixed tag is published, use `github:vvadik/opencode-guard#dist` in the same commands or install the release archive below. The `v0.1.0` source tag contains an npm build script that triggers Git dependency preparation and fails with OpenCode 2.3.2. The `#dist` source tracks the branch tip independently of release tags.
-
 ## Install a release archive
 
 Download the built package and its checksum from the same stable release. Run the following in an empty directory with Node.js, npm and the GitHub CLI installed. [GitHub Releases](https://github.com/vvadik/opencode-guard/releases)
 
 ```sh
-tag=v0.1.0
+tag=$(gh release view --repo vvadik/opencode-guard --json tagName --jq .tagName)
 archive="opencode-guard-${tag#v}.tgz"
 gh release download "$tag" --repo vvadik/opencode-guard --pattern "$archive" --pattern SHA256SUMS
 shasum -a 256 -c SHA256SUMS &&
   npm install --prefix "$HOME/.local/share/opencode-guard-releases/$tag" \
     --ignore-scripts --no-audit --no-fund "./$archive"
+realpath "$HOME/.local/share/opencode-guard-releases/$tag/node_modules/opencode-guard"
 ```
 
-Add the absolute package directory to the existing `plugins` array in `opencode.json` or `opencode.jsonc`. The directory contains the server entrypoint, TUI and shell launcher. Preserve other plugin declarations and permission rules. Explicit `ask` rules leave the host in a position to prompt if the guard fails to load.
-
-```json
-{
-  "plugins": ["/Users/USERNAME/.local/share/opencode-guard-releases/v0.1.0/node_modules/opencode-guard"],
-  "permissions": [
-    { "action": "shell", "resource": "*", "effect": "ask" },
-    { "action": "edit", "resource": "*", "effect": "ask" }
-  ],
-  "experimental": { "full_codemode": false }
-}
-```
+Use the printed absolute path as the guard entry in the host’s `plugins` array. Keep other plugin declarations.
 
 ```sh
-guard="$HOME/.local/share/opencode-guard-releases/v0.1.0/node_modules/opencode-guard/dist/cli.js"
+guard="$HOME/.local/share/opencode-guard-releases/$tag/node_modules/opencode-guard/dist/cli.js"
 node "$guard" init
 node "$guard" doctor --json
 opencode plugin list
@@ -70,7 +71,108 @@ opencode plugin list
 
 OpenCode 2.3.2 checks package plugins for updates on activation and periodically while running. Use `opencode plugin check <target>` to check an npm or Git package and `opencode plugin update <target>` to install its update. A local package directory is loaded as a local plugin. To update a release installation, install the new verified archive in a separate directory and replace its path in `plugins`. Keep the previous directory for rollback.
 
-On machines with the separately installed `opencode-guard-update` helper, `opencode-guard-update --check` checks GitHub’s latest stable Release and `opencode-guard-update` verifies the archive, installs it and switches the configured path. The helper is separate from the plugin distribution.
+## Configure `opencode-guard.json`
+
+The plugin reads settings when handling requests. Shell calls require a `sandbox` section. An empty object `{}` uses the defaults. The `autoReview` section is optional. Configure the host’s `plugins`, `permissions` and `experimental` separately in `opencode.json(c)`.
+
+### `sandbox`
+
+For lists, `[]` means no user entries. The guard also applies built-in allowances and mandatory protections as described under Shell and filesystem policy.
+
+| Field | Type | Default | Effect |
+|---|---|---|---|
+| `autoAllowBashIfSandboxed` | `boolean` | `true` | With `true`, a verified Seatbelt launch can clear a native `shell → ask` without a card or model call. `false` leaves the decision to OpenCode’s rules. |
+| `autoAllowEditInWritablePaths` | `boolean` | `false` | With `true`, a file `ask` can be approved when every verified target is writable. A protected target blocks the entire call. |
+| `filesystem.allowWrite` | `string[]` | `[]` | Extra shell write paths. The session directory is added automatically. The optional file-edit shortcut uses this list too. |
+| `filesystem.denyWrite` | `string[]` | `[]` | Blocks shell writes inside allowed regions. Takes precedence over `allowWrite` and excludes targets from the writable-path edit shortcut. |
+| `filesystem.denyRead` | `string[]` | `[]` | Restricts reads by the shell and reviewer. Accepts paths and globs. Relative rules start at the OpenCode process working directory. |
+| `filesystem.allowRead` | `string[]` | `[]` | Reopens paths for the shell within a `denyRead` region. The reviewer still applies `denyRead` to its own file reads and edit previews. |
+| `network.allowedDomains` | `string[]` | `[]` | Managed proxy destinations, e.g. `registry.npmjs.org:443`. An empty list closes external access. Patterns such as `*.example.org` are supported. |
+| `network.deniedDomains` | `string[]` | `[]` | Blocks matching destinations even if allowlisted, e.g. `admin.example.org` within `*.example.org`. |
+| `network.unrestricted` | `boolean` | `false` | `true` allows direct external network access. Omit both domain lists in this mode, including empty lists. |
+| `network.allowUnixSockets` | `string[]` | `[]` | Unix socket paths the process may access on macOS. Use this to permit a specific local service. |
+| `network.allowAllUnixSockets` | `boolean` | `false` | Allows access to all Unix sockets. Use `allowUnixSockets` to select individual sockets. |
+| `network.allowLocalBinding` | `boolean` | `false` | Allows the process to bind a local listening port, e.g. for a development server. |
+| `allowPty` | `boolean` | `false` | Allows sandboxed commands to use pseudo-terminals on macOS. |
+| `credentials.files` | `object[]` | `[]` | Credential files. Each entry specifies `path` and `mode` (`deny` or `mask`). The reviewer withholds original contents in both modes. |
+
+### `autoReview`
+
+| Field | Type | Default | Effect |
+|---|---|---|---|
+| `enabled` | `boolean` | `false` | `true` enables the model for outstanding `ask` requests. `false` or omission leaves prompts to OpenCode. The string `"true"` is invalid. |
+| `model` | `string` | — | Required when enabled. An available OpenCode model specified as `provider/model`. |
+| `variant` | `string` | — | Variant name for the selected model. Omit it to use the model’s default. |
+| `policy` | `string[]` | — | Required when enabled. Supply at least one line of decision policy. The reviewer receives the lines in order. |
+| `escalationMode` | `string` | `"ask"` | `ask` opens a card for an undecided result, error or timeout. `deny` refuses it without a card. An explicit model `allow` permits the action in either mode. |
+| `timeoutMs` | `integer` | `60000` | Total automated decision budget in milliseconds, from `5000` to `600000`. Time spent waiting for a human card response is separate. |
+| `answerSources` | `array` | `[]` | Additional user-answer sources: a shell command pattern, a `tool` and `answerPath` object with optional `when`, or a `message` object naming a UI metadata key. |
+
+### Build with npm registry and cache access
+
+Commands may contact npm over HTTPS and write to the build cache. The `reference` subdirectory is read-only for the shell. Edits in the writable part of the cache can proceed without a card. In `~/work/example` the read rules cover `.env` and `.env.*` in the project and its subdirectories. Replace this path with your project directory.
+
+```json
+{
+  "sandbox": {
+    "network": {
+      "allowedDomains": ["registry.npmjs.org:443"]
+    },
+    "filesystem": {
+      "allowWrite": ["~/Library/Caches/project-build"],
+      "denyWrite": ["~/Library/Caches/project-build/reference"],
+      "denyRead": [
+        "~/work/example/**/.env",
+        "~/work/example/**/.env.*"
+      ]
+    },
+    "autoAllowEditInWritablePaths": true
+  }
+}
+```
+
+### Review in an unattended session
+
+Replace `provider/model` with a model from `opencode models`. With a native `shell → ask` rule, ordinary sandboxed commands also go to review. External networking is closed for the shell. A request for confirmation or a timeout after 30 seconds denies the action.
+
+```json
+{
+  "sandbox": {
+    "autoAllowBashIfSandboxed": false,
+    "network": {
+      "allowedDomains": []
+    }
+  },
+  "autoReview": {
+    "enabled": true,
+    "model": "provider/model",
+    "policy": [
+      "Allow read-only inspection of the project.",
+      "Ask for confirmation before modifying files outside the workspace."
+    ],
+    "escalationMode": "deny",
+    "timeoutMs": 30000
+  }
+}
+```
+
+### User answers from a tool card
+
+Add this field to a configured `autoReview` section if you use the named tool. The guard checks the tool name, the `when` condition and the answered receipt at `answerPath`. Merely rendering the card supplies no consent.
+
+```json
+{
+  "answerSources": [
+    {
+      "tool": "openchamber_render",
+      "answerPath": "data.answer",
+      "when": {
+        "parameters.awaitAnswer": true
+      }
+    }
+  ]
+}
+```
 
 ## Shell and filesystem policy
 
@@ -83,21 +185,6 @@ On machines with the separately installed `opencode-guard-update` helper, `openc
 - **Denials.** For foreground shell results, the guard associates Seatbelt log records with the command and can append a `<sandbox_violations>` block. The absence of a log entry does not prove that the OS allowed every operation.
 
 ## Automatic permission review
-
-Enable review in `opencode-guard.json` with a configured model and a nonempty policy.
-
-```json
-{
-  "sandbox": { "network": { "allowedDomains": [] } },
-  "autoReview": {
-    "enabled": true,
-    "model": "provider/model",
-    "policy": ["Require separate user approval before publishing changes."],
-    "escalationMode": "ask",
-    "timeoutMs": 60000
-  }
-}
-```
 
 `enabled` accepts a JSON boolean. An omitted value or `false` leaves native prompts in place. For an enabled reviewer, `allow` permits the action and `deny` blocks it. A model `ask`, error, timeout, exhausted lookup budget or persistently malformed response follows `escalationMode`. Its default `ask` displays a card; `deny` refuses locally. The first malformed response allows one format repair. The optional `variant` selects a model variant.
 
@@ -119,6 +206,6 @@ The journal uses `$XDG_STATE_HOME/opencode-guard/reviews.jsonl` or `~/.local/sta
 
 ## Cutting a release tag
 
-Set the package version, run `npm run check` and inspect `npm pack --dry-run`. Commit the matching `dist/`, executable `bin/sandboxed-shell`, runtime license and both READMEs. Build explicitly with `npm run build:dist`. Adding a root `scripts.build`, install or preparation hook makes OpenCode 2.3.2 attempt Git dependency preparation again.
+Set the package version, run `npm run check` and inspect `npm pack --dry-run`. Commit the matching `dist/`, executable `bin/sandboxed-shell`, runtime license and both READMEs. Build explicitly with `npm run build:dist`. Keep the root manifest free of npm install and preparation hooks, including `scripts.build`, for native Git installation.
 
 Tag the verified commit `vMAJOR.MINOR.PATCH` matching the package version. The native client sees stable tags as soon as they are pushed and does not query the GitHub Release status. Attach `opencode-guard-<version>.tgz` and `SHA256SUMS` to the GitHub Release for archive installations.
