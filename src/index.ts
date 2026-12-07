@@ -8,7 +8,7 @@ import type { AutoReviewOptions } from "./autoreview/index.ts"
 import { readConfigFile } from "./config.ts"
 import { modelRef } from "./model.ts"
 import { setupSandbox } from "./sandbox/index.ts"
-import { bindFileEdits, type FileEditLookup } from "./sandbox/file-edits.ts"
+import { bindFileEdits, type FileEditLookup, recheckFileEditApprovals } from "./sandbox/file-edits.ts"
 
 /**
  * Two modules that know nothing of each other, each with its own section of
@@ -26,9 +26,11 @@ export async function setup(ctx: Plugin.Context, requests: Pick<AutoReviewOption
   // git root, which can be far wider (a home directory kept in git).
   const workspace = ctx.location.directory
   const sandbox = await setupSandbox(ctx, { workspace, section: () => readConfigFile().sandbox, fileEdits })
-  return setupAutoReview(ctx, { workspace, section: () => readConfigFile().autoReview,
+  const stop = await setupAutoReview(ctx, { workspace, section: () => readConfigFile().autoReview,
     unreadable: sandbox.unreadable, writeScope: sandbox.writeScope, shellReview: sandbox.shellReview, ...requests,
   })
+  if (fileEdits) await recheckFileEditApprovals(ctx, fileEdits)
+  return stop
 }
 
 // The Promise API ignores request options in OpenCode 2.1–2.2. Run generation

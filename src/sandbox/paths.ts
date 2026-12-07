@@ -18,9 +18,9 @@ export function protectedPaths(workspace: string, writableWorkspace = workspace)
   const configDir = resolveConfigDir()
   // Include the authorized spelling and the resolved directory, even when
   // the protected descendants do not exist yet.
-  const roots = new Set([workspace, writableWorkspace, editTarget(workspace, true)])
+  const roots = new Set([workspace, writableWorkspace, editTarget(workspace, true).path])
   // OpenCode 2.3.2 ConfigDiscovery checks from the session directory to the filesystem root.
-  const configRoots = new Set([...roots, ...ancestorDirectories(workspace).flatMap((dir) => [dir, editTarget(dir, true)])])
+  const configRoots = new Set([...roots, ...ancestorDirectories(workspace).flatMap((dir) => [dir, editTarget(dir, true).path])])
   return [...new Set([
     ...Array.from(roots).flatMap((root) => [
       join(root, ".git", "hooks"),
@@ -43,7 +43,7 @@ export function protectedEdits(resources: readonly string[], workspace: string):
       const path = isAbsolute(expanded) ? expanded : `${workspace}/${expanded}`
       const spelling = normalizePathForSandbox(path, { literal: true })
       // OpenCode also uses edit permission for operations on directories.
-      const target = editTarget(path, true)
+      const target = editTarget(path, true).path
       return denies.some((matches) => matches(spelling) || matches(target))
     })
   } catch {
@@ -90,15 +90,15 @@ export function claudeUnreadable(): string[] {
 }
 
 /** Resolve existing parents before appending a new target's missing suffix. */
-function editTarget(path: string, allowDirectory = false): string {
+function editTarget(path: string, allowDirectory = false) {
   const missing: string[] = []
   for (;;) {
     try {
       const real = realpathSync(path)
-      const stat = statSync(real)
-      if (stat.isDirectory() && (missing.length > 0 || allowDirectory)) return join(real, ...missing)
-      if (missing.length > 0 || !stat.isFile() || stat.nlink > 1) throw new Error("Not an unambiguous edit target")
-      return real
+      const stat = statSync(real, { bigint: true })
+      const directory = stat.isDirectory() && (missing.length > 0 || allowDirectory)
+      if (!directory && (missing.length > 0 || !stat.isFile() || stat.nlink > 1n)) throw new Error("Not an unambiguous edit target")
+      return { path: join(real, ...missing), ancestor: real, device: stat.dev, inode: stat.ino }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
       // A dangling symlink must not be treated as a new file at its own name.
@@ -111,6 +111,12 @@ function editTarget(path: string, allowDirectory = false): string {
       path = dirname(path)
     }
   }
+}
+
+/** A leaf's identity, or the closest existing ancestor when the leaf is missing. */
+export function snapshotEditTargets(paths: readonly string[]) {
+  try { return paths.map((path) => editTarget(path, true)) }
+  catch { return undefined }
 }
 
 type PathEntry = ReturnType<typeof macGetMandatoryDenyEntries>[number]
@@ -143,7 +149,7 @@ export function writableEdits(resources: readonly string[], workspace: string, s
       const expanded = expandTilde(resource)
       // Do not fold '..' across a symlink before resolving it on disk.
       const full = isAbsolute(expanded) ? expanded : `${workspace}/${expanded}`
-      const target = editTarget(full)
+      const target = editTarget(full).path
       const spelling = normalizePathForSandbox(full, { literal: true })
       return !denies.some((matches) => matches(spelling) || matches(target)) && allows.some((matches) => matches(target))
     })

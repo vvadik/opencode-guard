@@ -150,7 +150,7 @@ export async function setupSandbox(ctx: Plugin.Context, options: SandboxOptions)
       const matches = sameResources && edit.resources.length === event.resources.length
       // T3's stand-in card appends a display row; auto review validates its token.
       const standIn = sameResources && edit.resources.length + 1 === event.resources.length && typeof event.metadata?.[STAND_IN] === "string"
-      if ((edit && !matches && !standIn) || protectedEdits(paths, options.workspace)) {
+      if ((edit && !matches && !standIn) || protectedEdits(paths, options.workspace) || (matches && !edit.captureTargets())) {
         event.effect = "deny"
         event.message = EDIT_TARGET_DENIED
       } else if (standIn) event.effect = "ask"

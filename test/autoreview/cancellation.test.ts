@@ -14,7 +14,7 @@ test("the actual plugin entry interrupts the host Effect, even though the Promis
   let interrupted = false
   let started = false
   let prompt = ""
-  let evaluate!: (event: unknown) => Effect.Effect<void>
+  const evaluations: Array<(event: unknown) => Effect.Effect<void>> = []
   const registration = Effect.succeed({ dispose: Effect.void })
   const asked = Promise.withResolvers<any>()
   const unused: any = new Proxy(() => {}, { get: () => unused, apply: () => { throw new Error("Unexpected host operation") } })
@@ -24,7 +24,7 @@ test("the actual plugin entry interrupts the host Effect, even though the Promis
     options: {},
     shell: { hook: () => registration },
     tool: { hook: () => registration, transform: (callback: (editor: unknown) => void) => Effect.sync(() => { callback({ update: () => {} }); return { dispose: Effect.void } }) },
-    permission: { hook: (_: string, callback: typeof evaluate) => Effect.sync(() => { evaluate = callback; return { dispose: Effect.void } }), assert: (input: unknown) => Effect.sync(() => { asked.resolve(input) }) },
+    permission: { hook: (_: string, callback: (event: unknown) => Effect.Effect<void>) => Effect.sync(() => { evaluations.push(callback); return { dispose: Effect.void } }), assert: (input: unknown) => Effect.sync(() => { asked.resolve(input) }) },
     event: { subscribe: () => Stream.fromAsyncIterable((async function* () {
       const request = await asked.promise
       yield { id: "evt_asked", created: Date.now(), type: "permission.asked", data: { ...request, id: "per_cancel" } }
@@ -42,7 +42,8 @@ test("the actual plugin entry interrupts the host Effect, even though the Promis
   }, { get: (target, name) => name in target ? target[name as keyof typeof target] : unused })
   await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
     yield* plugin.effect(host)
-    yield* evaluate({ sessionID: "ses_test_cancellation", action: "edit", resources: ["/outside"], effect: "ask" })
+    const event = { sessionID: "ses_test_cancellation", action: "edit", resources: ["/outside"], effect: "ask" }
+    for (const evaluate of evaluations) yield* evaluate(event)
   })))
   expect(started).toBe(true)
   expect(prompt).toContain('{"child_prompt":"read"}')

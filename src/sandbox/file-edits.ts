@@ -1,15 +1,22 @@
 import { dirname, parse, relative, resolve } from "node:path"
+import { isDeepStrictEqual } from "node:util"
 import { FileAccess } from "@opencode/core/file-access"
+import type { Plugin } from "@opencode/plugin"
 import type { ToolEditor } from "@opencode/plugin/effect/tool"
 import type { PermissionEvaluation } from "@opencode/plugin/promise/permission"
 import { Tool } from "@opencode/schema/tool"
 import { isAtOrUnder } from "@anthropic-ai/sandbox-runtime/dist/sandbox/sandbox-utils.js"
 import { Effect, Result } from "effect"
-import { protectedEdits } from "./paths.ts"
+import { protectedEdits, snapshotEditTargets } from "./paths.ts"
 
 export const EDIT_TARGET_DENIED = "opencode-guard: editing a protected path or ambiguous target is denied"
 
-type FileEdit = { paths: readonly string[]; resources: readonly string[] }
+type FileEdit = {
+  paths: readonly string[]
+  resources: readonly string[]
+  captureTargets(): boolean
+  targetsUnchanged(): boolean
+}
 export type FileEditLookup = (event: PermissionEvaluation) => FileEdit | undefined
 
 /** Decode targets using the same patch parser OpenCode resolves from its own dependencies. */
@@ -55,7 +62,12 @@ export function bindFileEdits(location: { directory: string; project: { director
           return yield* new Tool.Error({ message: EDIT_TARGET_DENIED })
         }
         const call = key(context.sessionID, context.messageID, context.id)
-        const edit = { paths, resources }
+        let initial: ReturnType<typeof snapshotEditTargets>
+        const edit: FileEdit = {
+          paths, resources,
+          captureTargets: () => (initial ??= snapshotEditTargets(paths)) !== undefined,
+          targetsUnchanged: () => initial !== undefined && isDeepStrictEqual(initial, snapshotEditTargets(paths)),
+        }
         return yield* Effect.acquireUseRelease(
           Effect.sync(() => { active.set(call, edit) }),
           () => execute(input, context),
@@ -65,4 +77,16 @@ export function bindFileEdits(location: { directory: string; project: { director
     })
   }
   return { lookup, transform }
+}
+
+/** Register after auto review, which awaits both generation and its replacement card inside evaluate. */
+export async function recheckFileEditApprovals(ctx: Plugin.Context, lookup: FileEditLookup) {
+  await ctx.permission.hook("evaluate", (event) => {
+    if (event.action !== "edit" || event.effect !== "allow") return
+    const edit = lookup(event)
+    if (edit && (!edit.targetsUnchanged() || protectedEdits(edit.paths, ctx.location.directory))) {
+      event.effect = "deny"
+      event.message = "opencode-guard: file edit targets changed while permission was being evaluated"
+    }
+  })
 }
