@@ -17,11 +17,14 @@ async function inputPaths(tool: string, input: unknown): Promise<readonly string
   const fields = input as { path?: unknown; patchText?: unknown } | null
   if (tool !== "patch") return typeof fields?.path === "string" ? [fields.path] : []
   if (typeof fields?.patchText !== "string") return []
+  if (!fields.patchText) throw new Tool.Error({ message: "patchText is required" })
   const core = dirname(Bun.resolveSync("@opencode/core/file-access", import.meta.dir))
-  const { parse: parsePatch }: { parse: (text: string) => Result.Result<readonly { path: string; movePath?: string }[], unknown> } =
+  const { parse: parsePatch }: { parse: (text: string) => Result.Result<readonly { path: string; movePath?: string }[], { message: string }> } =
     await import(Bun.resolveSync("@opencode/util/patch", core))
   const parsed = parsePatch(fields.patchText)
-  return Result.isSuccess(parsed) ? parsed.success.flatMap(({ path, movePath }) => movePath ? [path, movePath] : [path]) : []
+  if (Result.isFailure(parsed)) throw new Tool.Error({ message: `patch verification failed: ${parsed.failure.message}` })
+  if (parsed.success.length === 0) throw new Tool.Error({ message: "patch rejected: empty patch" })
+  return parsed.success.flatMap(({ path, movePath }) => movePath ? [path, movePath] : [path])
 }
 
 export function bindFileEdits(location: { directory: string; project: { directory: string } }) {
@@ -42,7 +45,10 @@ export function bindFileEdits(location: { directory: string; project: { director
       const execute = tool.execute
       // The host calls execute with the decoded input after all execute.before hooks.
       tool.execute = (input, context) => Effect.gen(function* () {
-        const requested = yield* Effect.tryPromise({ try: () => inputPaths(name, input), catch: () => new Tool.Error({ message: EDIT_TARGET_DENIED }) })
+        const requested = yield* Effect.tryPromise({
+          try: () => inputPaths(name, input),
+          catch: (error) => error instanceof Tool.Error ? error : new Tool.Error({ message: EDIT_TARGET_DENIED }),
+        })
         const paths = [...new Set(requested.map((path) => FileAccess.resolvePath(workspace, path)))]
         const resources = [...new Set(paths.map(resource))]
         if (paths.length === 0 || paths.length !== resources.length || protectedEdits(paths, workspace)) {

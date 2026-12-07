@@ -72,6 +72,14 @@ describe("native file edit targets", () => {
     expect(h.prompts).toEqual([])
   })
 
+  test("reports native diagnostics when patch text is missing, malformed, or has no hunks", async () => {
+    const h = await fixture()
+    await expect(h.edit("patch", { patchText: "" }, [])).rejects.toThrow("patchText is required")
+    await expect(h.edit("patch", { patchText: "fixture" }, [])).rejects.toThrow("patch verification failed: The first line of the patch must be '*** Begin Patch'")
+    await expect(h.edit("patch", { patchText: "*** Begin Patch\n*** End Patch" }, [])).rejects.toThrow("patch rejected: empty patch")
+    expect(h.decided).toEqual([])
+  })
+
   test("keeps an unbound request and an appended permission card on the native ask path", async () => {
     const h = await fixture()
     await h.request({ sessionID: "s", action: "edit", resources: ["ordinary.txt"] })
