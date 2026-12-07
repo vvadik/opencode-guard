@@ -8,6 +8,8 @@ import type { Plugin } from "@opencode/plugin"
  * Even an actual request for it must still ask (see the evaluate hook).
  */
 const PATTERN = "auto review consent"
+/** Metadata marking a replacement permission card. Auto review verifies its token. */
+export const STAND_IN = "opencode-guard.stand-in"
 
 export const rememberPattern = (): string => PATTERN
 export const isRememberPattern = (resource: string): boolean => resource === PATTERN

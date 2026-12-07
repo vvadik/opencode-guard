@@ -8,6 +8,7 @@ import type { AutoReviewOptions } from "./autoreview/index.ts"
 import { readConfigFile } from "./config.ts"
 import { modelRef } from "./model.ts"
 import { setupSandbox } from "./sandbox/index.ts"
+import { bindFileEdits, type FileEditLookup } from "./sandbox/file-edits.ts"
 
 /**
  * Two modules that know nothing of each other, each with its own section of
@@ -20,11 +21,11 @@ import { setupSandbox } from "./sandbox/index.ts"
  * its request carries the agent's explanation by the time auto review sees it,
  * and the reviewer kept away from what the sandbox keeps unreadable.
  */
-export async function setup(ctx: Plugin.Context, requests: Pick<AutoReviewOptions, "generate" | "context" | "sessionInfo"> = {}) {
+export async function setup(ctx: Plugin.Context, requests: Pick<AutoReviewOptions, "generate" | "context" | "sessionInfo"> = {}, fileEdits?: FileEditLookup) {
   // Only the session's own directory: the project directory is the enclosing
   // git root, which can be far wider (a home directory kept in git).
   const workspace = ctx.location.directory
-  const sandbox = await setupSandbox(ctx, { workspace, section: () => readConfigFile().sandbox })
+  const sandbox = await setupSandbox(ctx, { workspace, section: () => readConfigFile().sandbox, fileEdits })
   return setupAutoReview(ctx, { workspace, section: () => readConfigFile().autoReview,
     unreadable: sandbox.unreadable, writeScope: sandbox.writeScope, shellReview: sandbox.shellReview, ...requests,
   })
@@ -36,10 +37,12 @@ export default EffectPlugin.define({
   id: "opencode-guard",
   effect: (host) => Effect.gen(function* () {
     const run = Effect.runPromiseWith(yield* Effect.context())
+    const edits = bindFileEdits(host.location)
+    yield* host.tool.transform(edits.transform)
     yield* fromPromise(Plugin.define({ id: "opencode-guard", setup: (ctx) => setup(ctx, {
       generate: (input, signal) => run(host.generate.text({ prompt: input.prompt, model: modelRef(input.model) }), { signal }),
       context: (sessionID, signal) => run(host.session.context({ sessionID: Session.ID.make(sessionID) }), { signal }),
       sessionInfo: (sessionID, signal) => run(host.session.get({ sessionID: Session.ID.make(sessionID) }), { signal }),
-    }) })).effect(host)
+    }, edits.lookup) })).effect(host)
   }),
 })

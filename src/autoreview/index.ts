@@ -7,7 +7,7 @@ import { atPath, type AutoReviewConfig, type ModelRef, loadAutoReview, readEscal
 import { words } from "./i18n.ts"
 import { logReview, type PermissionDecision, type ReviewStats } from "./log.ts"
 import { look, type ReadRule } from "./look.ts"
-import { isRememberPattern, memoryPrefix, rememberedPermissions, rememberPattern } from "./memory.ts"
+import { isRememberPattern, memoryPrefix, rememberedPermissions, rememberPattern, STAND_IN } from "./memory.ts"
 import { Processes } from "./processes.ts"
 import { type T3ThreadMode, t3ThreadMode } from "./t3.ts"
 import {
@@ -60,8 +60,6 @@ export interface AutoReviewOptions {
   readonly t3Mode?: (sessionID: string) => T3ThreadMode | Promise<T3ThreadMode>
 }
 
-/** The key in the details of the prompt this module raises, which marks it as its own. */
-const STAND_IN = "opencode-guard.stand-in"
 /** The card's review line: the feature's own name, then the review's reason in the chat's language. */
 const REVIEW = "Auto review: "
 /** T3 Code names the MCP server it adds for a thread `t3-code-<thread>`. */

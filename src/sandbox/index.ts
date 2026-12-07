@@ -8,6 +8,8 @@ import { type Denials, systemDenials } from "./denials.ts"
 import { autoAllowsSandboxed, sandboxConfig, sandboxSection, wrapCommand } from "./sandbox.ts"
 import { blocked, boundedViolations, SANDBOX_VIOLATIONS, withViolations } from "./violations.ts"
 import { protectedEdits, writableEdits } from "./paths.ts"
+import { EDIT_TARGET_DENIED, type FileEditLookup } from "./file-edits.ts"
+import { STAND_IN } from "../autoreview/memory.ts"
 
 /**
  * The sandbox module: runs OpenCode's shell commands in Claude Code's sandbox,
@@ -27,6 +29,7 @@ export interface SandboxOptions {
   /** What Seatbelt denied each sandboxed command; read from the system log by default. */
   readonly denials?: Denials
   readonly passes?: Passes
+  readonly fileEdits?: FileEditLookup
 }
 
 /** A comment used once to link the native shell invocation to its tool call. */
@@ -140,9 +143,23 @@ export async function setupSandbox(ctx: Plugin.Context, options: SandboxOptions)
   // reuse a verified escape or skip review for a matching sandboxed launch.
   await ctx.permission.hook("evaluate", async (event) => {
     if (event.effect === "deny") return
-    if (event.action === "edit" && protectedEdits(event.resources, options.workspace)) {
-      event.effect = "deny"
-      event.message = "opencode-guard: editing a protected path or ambiguous target is denied"
+    if (event.action === "edit") {
+      const edit = options.fileEdits?.(event)
+      const paths = edit?.paths ?? event.resources
+      const sameResources = edit !== undefined && edit.resources.every((resource, index) => resource === event.resources[index])
+      const matches = sameResources && edit.resources.length === event.resources.length
+      // T3's stand-in card appends a display row; auto review validates its token.
+      const standIn = sameResources && edit.resources.length + 1 === event.resources.length && typeof event.metadata?.[STAND_IN] === "string"
+      if ((edit && !matches && !standIn) || protectedEdits(paths, options.workspace)) {
+        event.effect = "deny"
+        event.message = EDIT_TARGET_DENIED
+      } else if (standIn) event.effect = "ask"
+      else if (event.effect === "ask" && (matches || (options.fileEdits === undefined && event.source === undefined))) {
+        try {
+          const section = sandboxSection(options.section())
+          if (section.autoAllowEditInWritablePaths === true && writableEdits(paths, options.workspace, sandboxConfig(section, options.workspace).filesystem)) event.effect = "allow"
+        } catch { /* Unknown settings leave the request to the original permission and review flow. */ }
+      }
       return
     }
     const key = event.source?.type === "tool" ? callKey(event.sessionID, event.source.messageID, event.source.id) : undefined
@@ -155,11 +172,6 @@ export async function setupSandbox(ctx: Plugin.Context, options: SandboxOptions)
       const verified = key === undefined ? undefined : passes.nativeCheck(key, event.resources, native)
       const check = native && key !== undefined ? runs.get(key)?.checkSandboxed : undefined
       if (event.effect === "ask" && (verified ?? (check !== undefined && autoAllow() && await check(event)))) event.effect = "allow"
-    } else if (event.action === "edit" && event.effect === "ask") {
-      try {
-        const section = sandboxSection(options.section())
-        if (section.autoAllowEditInWritablePaths === true && writableEdits(event.resources, options.workspace, sandboxConfig(section, options.workspace).filesystem)) event.effect = "allow"
-      } catch { /* Unknown settings leave the request to the original permission and review flow. */ }
     }
   })
   // A shell call asking to leave the sandbox asks here, before OpenCode decodes

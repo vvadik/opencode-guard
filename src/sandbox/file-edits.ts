@@ -1,0 +1,62 @@
+import { dirname, parse, relative, resolve } from "node:path"
+import { FileAccess } from "@opencode/core/file-access"
+import type { ToolEditor } from "@opencode/plugin/effect/tool"
+import type { PermissionEvaluation } from "@opencode/plugin/promise/permission"
+import { Tool } from "@opencode/schema/tool"
+import { isAtOrUnder } from "@anthropic-ai/sandbox-runtime/dist/sandbox/sandbox-utils.js"
+import { Effect, Result } from "effect"
+import { protectedEdits } from "./paths.ts"
+
+export const EDIT_TARGET_DENIED = "opencode-guard: editing a protected path or ambiguous target is denied"
+
+type FileEdit = { paths: readonly string[]; resources: readonly string[] }
+export type FileEditLookup = (event: PermissionEvaluation) => FileEdit | undefined
+
+/** Decode targets using the same patch parser OpenCode resolves from its own dependencies. */
+async function inputPaths(tool: string, input: unknown): Promise<readonly string[]> {
+  const fields = input as { path?: unknown; patchText?: unknown } | null
+  if (tool !== "patch") return typeof fields?.path === "string" ? [fields.path] : []
+  if (typeof fields?.patchText !== "string") return []
+  const core = dirname(Bun.resolveSync("@opencode/core/file-access", import.meta.dir))
+  const { parse: parsePatch }: { parse: (text: string) => Result.Result<readonly { path: string; movePath?: string }[], unknown> } =
+    await import(Bun.resolveSync("@opencode/util/patch", core))
+  const parsed = parsePatch(fields.patchText)
+  return Result.isSuccess(parsed) ? parsed.success.flatMap(({ path, movePath }) => movePath ? [path, movePath] : [path]) : []
+}
+
+export function bindFileEdits(location: { directory: string; project: { directory: string } }) {
+  const workspace = resolve(location.directory)
+  const project = resolve(location.project.directory)
+  const active = new Map<string, FileEdit>()
+  const key = (sessionID: string, messageID: string, id: string) => JSON.stringify([sessionID, messageID, id])
+  const resource = (path: string) => {
+    const internal = isAtOrUnder(path, workspace) || (project !== parse(project).root && isAtOrUnder(path, project))
+    return (internal ? relative(workspace, path) || "." : path).replaceAll("\\", "/")
+  }
+  const lookup: FileEditLookup = (event) => {
+    const source = event.source
+    if (source?.type === "tool") return active.get(key(event.sessionID, source.messageID, source.id))
+  }
+  const transform = (editor: ToolEditor) => {
+    for (const name of ["edit", "write", "patch"]) editor.update(name, (tool) => {
+      const execute = tool.execute
+      // The host calls execute with the decoded input after all execute.before hooks.
+      tool.execute = (input, context) => Effect.gen(function* () {
+        const requested = yield* Effect.tryPromise({ try: () => inputPaths(name, input), catch: () => new Tool.Error({ message: EDIT_TARGET_DENIED }) })
+        const paths = [...new Set(requested.map((path) => FileAccess.resolvePath(workspace, path)))]
+        const resources = [...new Set(paths.map(resource))]
+        if (paths.length === 0 || paths.length !== resources.length || protectedEdits(paths, workspace)) {
+          return yield* new Tool.Error({ message: EDIT_TARGET_DENIED })
+        }
+        const call = key(context.sessionID, context.messageID, context.id)
+        const edit = { paths, resources }
+        return yield* Effect.acquireUseRelease(
+          Effect.sync(() => { active.set(call, edit) }),
+          () => execute(input, context),
+          () => Effect.sync(() => { if (active.get(call) === edit) active.delete(call) }),
+        )
+      })
+    })
+  }
+  return { lookup, transform }
+}
